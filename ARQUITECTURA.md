@@ -1,0 +1,308 @@
+# Progresio — Arquitectura y especificaciones
+
+> Aplicación web para diseñar y formular proyectos de inversión con IA bajo la metodología de Marco Lógico: desde un brief de dos campos hasta el expediente completo (involucrados, árboles, matriz, actividades, cronograma, presupuesto) y su informe exportable.
+
+---
+
+## 1. Resumen
+
+| Aspecto | Decisión |
+| --- | --- |
+| Tipo | Aplicación web (app screen / herramienta de trabajo), responsive, en español |
+| Framework | Next.js 16 (App Router) + React 19 + TypeScript |
+| Estilos | Tailwind CSS v4 + tokens CSS propios |
+| IA | Google Gemini vía `@google/genai`, solo desde el servidor, salida JSON estructurada + validación Zod + reintento |
+| Autenticación | Supabase Auth (email + contraseña) con `@supabase/ssr` |
+| Persistencia | Supabase Postgres (tabla `projects`, documento JSONB por proyecto) con RLS por usuario |
+| Estado cliente | Zustand + Immer, autoguardado con debounce en Supabase |
+| Exportables | PDF (informe imprimible A4 con `@media print`), Excel (`.xlsx` con ExcelJS), respaldo JSON |
+| Despliegue | Vercel (funciones Node.js, `maxDuration = 60`) |
+| Monedas | COP (predeterminada), USD, EUR — seleccionables por proyecto |
+
+---
+
+## 2. Flujo funcional
+
+1. **Acceso** — `/entrar`: registro e inicio de sesión con email y contraseña.
+2. **Mis proyectos** — `/`: lista de proyectos del usuario, crear nuevo, cargar proyecto de ejemplo, eliminar.
+3. **Nuevo proyecto** — `/nuevo`: dos campos.
+   - **Campo 1**: situación problemática, población objetivo y ubicación.
+   - **Campo 2**: soluciones actuales y resultados o cambios que han tenido en la población.
+   - Ajustes: moneda (COP/USD/EUR), fecha de inicio del cronograma. Nombre opcional (la IA propone título).
+4. **Alternativas** — la IA devuelve **4 alternativas** con mecanismos de intervención distintos entre sí y respecto a las soluciones actuales. Se comparan, se pueden regenerar con una indicación opcional y se elige una.
+5. **Construcción autónoma** — al elegir una alternativa se ejecuta el pipeline:
+   `Involucrados → Árboles (problema y soluciones) → Marco lógico → Actividades → Presupuesto → Resumen`.
+   El progreso se ve en vivo; si una etapa falla se detiene y se puede **reintentar desde esa etapa** sin perder lo anterior.
+6. **Taller de edición** — cada sección generada es editable en línea (textos, indicadores, partidas, fechas, responsables) y se puede regenerar con IA (con indicación opcional).
+7. **Entrega** — `/proyecto/[id]/informe`: informe completo imprimible (Guardar como PDF), descarga Excel y respaldo JSON.
+
+### Estados del proyecto
+
+| `stage` | Significado | Pantalla de entrada |
+| --- | --- | --- |
+| `brief` | Creado con el brief, sin alternativas todavía | redirige a Alternativas |
+| `alternatives` | Alternativas generadas, pendiente elegir | Alternativas |
+| `building` | Pipeline en ejecución o interrumpido | Resumen muestra el progreso |
+| `ready` | Expediente completo | Resumen |
+
+El detalle de construcción vive en `build.stages[etapa] = { status: 'idle' | 'running' | 'done' | 'error', error? }`. Si se recarga la página con una etapa en `running`, el cliente la marca como interrumpida y ofrece "Reanudar construcción".
+
+---
+
+## 3. Modelo de datos
+
+### 3.1 Supabase (Postgres)
+
+```sql
+public.projects (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  title text not null default 'Proyecto sin título',
+  data jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+)
+```
+
+- RLS activo: `select/insert/update/delete` permitidos solo cuando `auth.uid() = user_id`.
+- Trigger `set_updated_at` actualiza `updated_at`.
+- `title` se mantiene sincronizado con `data.meta.title` para listar rápido; todo lo demás vive en `data`.
+- Migración: `supabase/migrations/0001_init.sql`.
+
+### 3.2 Documento `Project` (TypeScript, `src/lib/types.ts`)
+
+```
+Project
+├─ id, createdAt, updatedAt
+├─ stage: 'brief' | 'alternatives' | 'building' | 'ready'
+├─ brief { situation, currentSolutions }
+├─ meta { title, currency, startDate, location, population, sector, organization, durationMonths }
+├─ build { status, currentStage, stages: Record<BuildStage, { status, error? }> }
+├─ alternatives: Alternative[]          (4 propuestas: enfoque, mecanismo, idea, acciones, cambio esperado, novedad, riesgos, factibilidad…)
+├─ selectedAlternativeId
+├─ stakeholders: Stakeholder[]          (actor, tipo, rol, expectativa, poder, posición, estrategia)
+├─ problemTree { central, causes: TreeNode[], effects: TreeNode[] }    (2 niveles: causa → subcausas)
+├─ objectiveTree { central, means: TreeNode[], ends: TreeNode[] }      (espejo positivo del árbol de problemas)
+├─ logframe { fin: Level, proposito: Level, components: Component[] }
+│     Level = { statement, indicators: Indicator[], meansOfVerification: string[], assumptions: string[] }
+│     Indicator = { id, name, baseline, target }
+├─ activities: Activity[]
+│     Activity = { id, componentId, code, name, description, responsible,
+│                  resultIndicators: string[], assumptions: string[], startMonth, durationMonths, budgetItems: BudgetItem[] }
+│     BudgetItem = { id, category, description, unit, quantity, months, monthlyCost }
+│     category ∈ 'talento' | 'equipos' | 'materiales' | 'servicios' | 'tecnologia'
+├─ budgetSettings { contingencyPct }
+└─ summary { problemStatement, justification, generalObjective, expectedResults[], sustainability, risks[] }
+```
+
+Los importes, la duración y los indicadores derivados **no se guardan**: se calculan con funciones puras (`src/lib/budget.ts`) para que siempre cuadren.
+
+---
+
+## 4. Reglas de cálculo
+
+### 4.1 Presupuesto (`computeBudget`)
+
+- Costo total de una partida = `cantidad × tiempo de uso (meses) × costo por mes`.
+- Subtotal por actividad = suma de sus partidas. Subtotal por componente = suma de sus actividades.
+- Subtotal general = suma de todas las partidas.
+- Imprevistos = `subtotal × contingencyPct / 100` (por defecto 5 %).
+- **Total = subtotal + imprevistos**.
+- Desembolso mensual: el total de cada partida se reparte linealmente entre los meses de la actividad (`startMonth … startMonth + durationMonths − 1`).
+- Redondeo a 2 decimales solo en la presentación; los cálculos usan el valor completo.
+
+### 4.2 Cronograma (`computeSchedule`)
+
+- `startDate` es el primer día del mes de inicio (formato `YYYY-MM-01`).
+- Una actividad ocupa los meses `[startMonth, startMonth + durationMonths − 1]`.
+- Duración total del proyecto = máximo mes de finalización de las actividades.
+- `startMonth` ≥ 1 y `durationMonths` ≥ 1.
+
+### 4.3 Chequeo de coherencia (`computeCoherence`)
+
+Lista de verificaciones derivadas en vivo:
+
+- Cada componente tiene al menos un indicador con línea base y meta.
+- Fin y propósito tienen indicadores, medios de verificación y supuestos.
+- Cada actividad tiene responsable, al menos un indicador de resultado y al menos un supuesto.
+- Cada actividad tiene al menos una partida presupuestaria.
+- Todas las actividades tienen fechas válidas dentro del horizonte.
+- El presupuesto total es mayor que cero.
+- Existe resumen ejecutivo.
+
+---
+
+## 5. Arquitectura de la aplicación
+
+```
+Navegador (React client components)
+├─ Supabase Auth (cookies, @supabase/ssr)      ← login / sesión
+├─ Supabase Postgres (RLS)                       ← CRUD de projects
+├─ Zustand store + autosave (debounce 900 ms)
+└─ fetch → API Routes (Node runtime, Vercel)
+     ├─ POST /api/ai/[stage]        (requiere sesión)  → Gemini → JSON validado
+     └─ GET  /api/proyectos/[id]/excel (requiere sesión) → ExcelJS → .xlsx
+```
+
+- **Sin middleware**: la protección de rutas se hace en cliente (redirección a `/entrar` si no hay sesión) y **toda API verifica la sesión en servidor** con `supabase.auth.getUser()`; las consultas a `projects` pasan por RLS. La clave de Gemini nunca llega al navegador.
+- **Orquestación en el cliente**: el pipeline de construcción vive en un runner montado en el layout del taller (`BuildRunner`). Cada etapa es una petición independiente; el cliente envía el contexto necesario, recibe el resultado, lo normaliza (ids, códigos), actualiza el store y se autoguarda. Así se evitan timeouts largos y se puede reintentar por etapa.
+- **Regenerar con IA**: cualquier sección se puede regenerar llamando a la misma etapa con `instruction` opcional; el servidor la añade al prompt. La UI pide confirmación antes de reemplazar datos.
+
+### 5.1 Endpoint de IA
+
+`POST /api/ai/[stage]` con `stage ∈ alternatives | stakeholders | trees | logframe | activities | budget | summary`.
+
+- Body: contexto según etapa + `instruction?`.
+- Respuesta: `{ data: … }` con el resultado ya normalizado o `{ error }` con código HTTP 4xx/5xx.
+- Implementación: `generateStructured()` en `src/lib/ai/gemini.ts`:
+  1. Construye prompt de sistema + usuario (`src/lib/ai/prompts.ts`).
+  2. Llama a Gemini con `responseMimeType: 'application/json'` y `responseSchema` (esquema OpenAPI de Gemini).
+  3. Parsea JSON (limpiando cercas de código si aparecen) y valida con Zod (`src/lib/ai/schemas.ts`).
+  4. Si falla, reintenta (máx. 2 intentos) enviando el error de validación como corrección.
+  5. Temperatura 0.8–1.0 según etapa; `maxOutputTokens` acorde al tamaño esperado.
+- Modelo: `GEMINI_MODEL` (por defecto `gemini-3-flash-preview`), con respaldos automáticos `GEMINI_FALLBACK_MODELS` (por defecto `gemini-flash-lite-latest`, `gemini-3.1-flash-lite`, `gemini-flash-latest`) cuando el principal devuelve saturación, lentitud o no está disponible.
+- Límite de ejecución: `export const maxDuration = 300` (con presupuesto interno de 240 s y 75 s máximos por llamada a Gemini).
+
+### 5.2 Etapas y contenido
+
+| Etapa | Entrada | Salida (JSON) | Normalización |
+| --- | --- | --- | --- |
+| `alternatives` | brief + moneda + instrucción | 4 alternativas | ids `alt-1…4` |
+| `stakeholders` | brief + alternativa elegida | 8–12 actores | ids `s1…` |
+| `trees` | brief + alternativa | problemas (central, causas+subcausas, efectos+subefectos) y objetivos (central, medios+submedios, fines+subfines) | ids `c1`, `c1.1`, `e1`, `m1`, `f1` |
+| `logframe` | brief + alternativa + árboles | fin, propósito, 3–4 componentes con indicadores, MV y supuestos | ids `comp-n`, códigos `C1…` |
+| `activities` | brief + meta + alternativa + componentes | 3–4 actividades por componente con responsable, indicadores de resultado, supuestos, mes de inicio y duración | `componentId`, códigos `1.1…`, ids `act-n` |
+| `budget` | ubicación, moneda, componentes y actividades | partidas por actividad en las 5 categorías | ids `bi-…`, clamp de meses a la duración de la actividad, números saneados |
+| `summary` | brief + meta + alternativa + componentes + totales | resumen ejecutivo | ids `ind-…` |
+
+### 5.3 Estructura de carpetas
+
+```
+src/
+├─ app/
+│  ├─ layout.tsx, globals.css, icon.svg
+│  ├─ page.tsx                              Mis proyectos
+│  ├─ entrar/page.tsx                       Login / registro
+│  ├─ nuevo/page.tsx                        Brief de 2 campos
+│  ├─ proyecto/[id]/
+│  │  ├─ (taller)/layout.tsx                Shell + provider + autosave + build runner
+│  │  ├─ (taller)/page.tsx                  Resumen / progreso de construcción
+│  │  ├─ (taller)/alternativas/page.tsx
+│  │  ├─ (taller)/involucrados/page.tsx
+│  │  ├─ (taller)/arbol-problemas/page.tsx
+│  │  ├─ (taller)/arbol-soluciones/page.tsx
+│  │  ├─ (taller)/marco-logico/page.tsx
+│  │  ├─ (taller)/actividades/page.tsx
+│  │  ├─ (taller)/cronograma/page.tsx
+│  │  ├─ (taller)/presupuesto/page.tsx
+│  │  └─ informe/page.tsx                   Informe imprimible
+│  └─ api/
+│     ├─ ai/[stage]/route.ts
+│     └─ proyectos/[id]/excel/route.ts
+├─ components/
+│  ├─ ui/            (Button, Field, Modal, EmptyState, Spinner, Pill, StringListEditor)
+│  ├─ workspace/     (WorkspaceShell, ProjectProvider, BuildRunner, BuildProgress, Logo, PageHeader)
+│  ├─ pages/         (vistas de cada sección)
+│  └─ charts/        (MonthlyBars, Gantt, BarList)
+└─ lib/
+   ├─ types.ts, constants.ts, format.ts, budget.ts, demo.ts, id.ts
+   ├─ store/projectStore.ts
+   ├─ ai/ (gemini.ts, schemas.ts, prompts.ts, apply.ts, payloads.ts)
+   ├─ supabase/ (client.ts, server.ts)
+   ├─ export/excel.ts
+   └─ auth/useRequireAuth.ts
+supabase/migrations/0001_init.sql
+```
+
+---
+
+## 6. Diseño visual y experiencia
+
+Dirección asignada por la skill de diseño (hoja *Framed sheet*, seed 1099671142): **marco tintado + hoja blanca**.
+
+### 6.1 Tokens
+
+| Rol | Valor |
+| --- | --- |
+| Fondo del marco (`--ground`) | `#f6f7f5` (paso cálido-neutro del tintado) |
+| Hoja / superficie | `#ffffff` |
+| Superficie elevada / cabeceras de tabla | `#f4f6f8` |
+| Elemento activo | `#ebedee` |
+| Bordes | `#e8eaec` (hoja y tarjetas), reglas `#f0f1f2`, controles `#cdced1` |
+| Tinta | `#131416`; secundaria `#5d5f60` |
+| Acento / dato | `#1b6c80` (azul petróleo) |
+| Positivo / negativo / aviso | `#1e7b4f` / `#c4242a` / `#92400e` |
+| Radios | hoja 16 px, tarjeta 8 px, control 6 px |
+| Medidas | sidebar 240 px, top bar 48 px, gap único 24 px, padding hoja 24–32 px |
+
+- **Tipografía**: IBM Plex Sans (400/500/600) vía `next/font/google`; IBM Plex Mono solo para códigos (`C1`, `ACT-1.1`, `FIN`). Cifras con `font-variant-numeric: tabular-nums`.
+- **Tamaños**: título 22–24, sección 16, KPI principal 30–32, cuerpo 14, pequeño 12. Sin mayúsculas espaciadas.
+- **Color**: interfaz casi acromática; el acento solo en datos, selección y la acción principal de IA. Sin gradientes, sin sombras en reposo, sin glass, sin emojis, sin la paleta morada/terracota típica.
+- **Elemento firma**: la cadena causal en la barra lateral (Alternativas → Involucrados → Árboles → Marco lógico → Actividades → Cronograma → Presupuesto → Resumen) y el **chequeo de coherencia** del expediente.
+
+### 6.2 Shell
+
+- Escritorio: sidebar de 240 px y top bar de 48 px sobre el marco tintado (sin línea entre ellos); la página es una hoja blanca con borde 1 px y radio 16 px, insertada 8 px del borde derecho e inferior. La hoja es el área con scroll.
+- Sidebar: marca Progresio (símbolo propio: cadena ascendente de tres nodos), selector "← Mis proyectos", título del proyecto, tres grupos de navegación (Diseño, Formulación, Entrega) con rutas reales y un punto de estado por sección (relleno si ya tiene datos), y pie con usuario + salir.
+- Top bar: título del proyecto, estado de guardado y acciones reales (Excel, Informe).
+- Móvil: el marco desaparece; top bar de 48 px con menú que abre un panel deslizable con la navegación; la hoja ocupa toda la pantalla. Tablas → fichas apiladas; Gantt con scroll horizontal; árboles apilados; el editor de presupuesto usa tarjetas por partida.
+
+### 6.3 Pantallas
+
+| Ruta | Pregunta que responde | Elemento dominante |
+| --- | --- | --- |
+| `/` Mis proyectos | ¿Qué proyectos tengo y cuál sigo? | Lista de proyectos con estado y presupuesto |
+| `/entrar` | ¿Cómo entro? | Formulario + marca |
+| `/nuevo` | ¿Qué problema y qué se ha hecho ya? | Dos campos guiados |
+| Alternativas | ¿Qué enfoque distinto elijo? | 4 propuestas comparables + acción de construir |
+| Involucrados | ¿Quiénes importan y cómo gestionarlos? | Fichas de actor con poder/posición |
+| Árbol de problemas / soluciones | ¿Qué causa qué? | Columnas Causas · Problema · Efectos |
+| Marco lógico | ¿Qué prometemos y cómo lo medimos? | Matriz de 4 columnas editable |
+| Actividades | ¿Qué haremos, quién y con qué indicador? | Actividades agrupadas por componente |
+| Cronograma | ¿Cuándo ocurre cada cosa? | Gantt de un solo tono |
+| Presupuesto | ¿Cuánto cuesta y en qué se va? | Total, categorías, partidas y desembolso mensual |
+| Resumen | ¿Cómo va el expediente completo? | Cifras clave + chequeo de coherencia |
+| Informe | Documento final | Hoja A4 imprimible |
+
+### 6.4 Movimiento
+
+Solo retroalimentación (hover, foco, presión, aparición de estados y progreso); nada decorativo. Respeto por `prefers-reduced-motion`.
+
+---
+
+## 7. Seguridad
+
+- `GEMINI_API_KEY`, `NEXT_PUBLIC_SUPABASE_URL` y `NEXT_PUBLIC_SUPABASE_ANON_KEY` en `.env.local` (ignorado por git) y en Vercel. `.env.example` documenta las variables.
+- Las claves de Gemini y cualquier clave de servicio nunca se exponen al cliente ni se versionan.
+- Cada endpoint de IA y de exportación valida la sesión con Supabase (`getUser()`), por lo que una URL pública no permite consumir cuota ajena.
+- RLS por `user_id` en `projects`. La descarga Excel lee el proyecto con el cliente del usuario (no usa `service_role`).
+- Supabase con "Confirm email" desactivado para email+contraseña mientras no haya SMTP propio (ver README).
+
+---
+
+## 8. Despliegue en Vercel
+
+1. Repositorio en GitHub → importar en Vercel (framework Next.js, sin configuración extra).
+2. Variables de entorno (Production y Preview): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `GEMINI_API_KEY`, opcionales `GEMINI_MODEL` y `GEMINI_FALLBACK_MODELS`.
+3. En Supabase → Authentication → URL Configuration: añadir la URL de Vercel.
+4. Ejecutar `supabase/migrations/0001_init.sql` en el SQL Editor.
+5. Las funciones usan Node.js runtime y `maxDuration = 60`.
+
+---
+
+## 9. Pruebas y verificación
+
+- `npm run test` (Vitest): presupuesto (totales, categorías, desembolsos), cronograma, chequeo de coherencia, normalización de resultados de IA.
+- `npm run build`: compilación de producción sin errores de tipos.
+- Prueba de humo de la API de IA con el modelo configurado.
+- Inspección visual con la skill de diseño (`inspect.mjs` / `lint.mjs`) a 1440, 768 y 390 px sobre la app en ejecución.
+
+---
+
+## 10. Limitaciones conocidas y siguientes pasos
+
+- Un proyecto pertenece a un solo usuario (sin colaboración ni equipos).
+- El PDF se obtiene con la impresión del navegador ("Guardar como PDF"), sin dependencia de Chromium en servidor.
+- Los costos que propone la IA son referenciales y editables; no consulta precios de mercado en vivo.
+- El desembolso mensual es una distribución lineal por actividad (no reprograma partidas individualmente).
+- Futuras iteraciones: evaluación económica (VAN/TIR), línea de tiempo con hitos, colaboración, historial de versiones, SMTP propio y OAuth.
