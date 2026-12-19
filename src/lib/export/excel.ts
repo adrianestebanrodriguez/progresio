@@ -1,8 +1,10 @@
 import ExcelJS from 'exceljs';
 import { categoryLabel } from '../constants';
 import { computeBudget, computeCoherence, computeSchedule, itemTotal } from '../budget';
-import { currencyDecimals, formatDateLong, formatNumber, monthRangeLabel } from '../format';
-import type { LogframeLevel, Project, TreeNode } from '../types';
+import { currencyDecimals, formatDateLong, formatNumber, formatPct, monthRangeLabel } from '../format';
+import { formatRunDate, formatTicket } from '../funding/display';
+import { improvementSectionLabel } from '../funding/sections';
+import type { Dofa, DofaItem, LogframeLevel, Project, TreeNode } from '../types';
 
 const INK = 'FF131416';
 const MUTED = 'FF5D5F60';
@@ -627,8 +629,289 @@ export async function buildProjectWorkbook(project: Project): Promise<Buffer> {
     row.getCell(5).alignment = { horizontal: 'right' };
   }
 
+  /* ----------------------------- Financiadores --------------------------- */
+
+  const funding = project.funding;
+  const wf = wb.addWorksheet('Financiadores', { views: [{ state: 'frozen', ySplit: 3, showGridLines: false }] });
+  wf.columns = [
+    { width: 5 },
+    { width: 34 },
+    { width: 18 },
+    { width: 16 },
+    { width: 22 },
+    { width: 9 },
+    { width: 12 },
+    { width: 9 },
+    { width: 10 },
+    { width: 10 },
+    { width: 48 },
+    { width: 12 },
+    { width: 30 },
+    { width: 26 },
+    { width: 22 },
+    { width: 10 },
+    { width: 24 },
+    { width: 36 },
+    { width: 30 },
+    { width: 48 },
+    { width: 48 },
+    { width: 30 },
+  ];
+  styleTitle(wf, 1, 'Radar de financiadores', 22);
+  styleSubtitle(
+    wf,
+    2,
+    funding.funders.length === 0
+      ? 'Aún no hay financiadores en el radar.'
+      : `${funding.funders.length} financiadores · ${funding.research.mode === 'web' ? 'búsqueda web con citas + catálogo curado' : 'catálogo curado'}${funding.research.lastRunAt ? ` · última búsqueda ${formatRunDate(funding.research.lastRunAt)}` : ''} · Encaje calculado en código (0–100) · Montos en su moneda original, sin conversión`,
+    22,
+  );
+  if (funding.funders.length > 0) {
+    headerRow(wf, 3, [
+      '#',
+      'Financiador',
+      'Tipo',
+      'País',
+      'Región / cobertura',
+      'Encaje',
+      'Estado',
+      'Elegible',
+      'Verificado',
+      'Confianza',
+      'Tesis de financiación',
+      'Base de la tesis',
+      'Áreas priorizadas',
+      'Instrumentos',
+      'Ticket',
+      'Moneda ticket',
+      'Plazo',
+      'Requisitos de elegibilidad',
+      'Documentos exigidos',
+      'Criterios de evaluación',
+      'Fuentes',
+      'Sitio web',
+    ]);
+    funding.funders.forEach((f, i) => {
+      const row = wf.addRow([
+        i + 1,
+        f.name,
+        f.type,
+        f.country || '—',
+        f.region || '—',
+        f.fit.score,
+        f.status === 'prioridad' ? 'Prioridad' : f.status === 'evaluar' ? 'Evaluar' : 'Descartado',
+        f.fit.eligible ? 'Sí' : 'No',
+        f.verified ? 'Sí' : 'No',
+        f.fit.confidence,
+        f.thesis,
+        f.thesisBasis === 'declarada' ? 'Declarada en la fuente' : 'Inferida de la fuente',
+        f.focusAreas.join('\n'),
+        f.instruments.join('\n'),
+        formatTicket(f.ticket),
+        f.ticket.currency || '—',
+        f.deadline ?? 'Sin dato en la fuente',
+        list(f.eligibility),
+        list(f.documents),
+        f.criteria
+          .map(
+            (c) =>
+              `${c.label} (${Math.round(c.weight * 100)} %): ${c.requirement} — Evidencia: ${c.evidenceRequired}`,
+          )
+          .join('\n'),
+        f.sources.map((s) => `${s.title || s.url}\n${s.url}${s.accessedAt ? ` · consultada ${formatRunDate(s.accessedAt)}` : ''}`).join('\n'),
+        f.website || '—',
+      ]);
+      row.eachCell((cell) => bodyCell(cell));
+      row.getCell(1).alignment = { vertical: 'top', horizontal: 'right' };
+      row.getCell(1).font = { name: 'Calibri', size: 10.5, color: { argb: MUTED } };
+      for (const col of [2, 6]) {
+        row.getCell(col).font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: INK } };
+      }
+      row.getCell(6).alignment = { vertical: 'top', horizontal: 'right' };
+      row.getCell(7).font = {
+        name: 'Calibri',
+        size: 10.5,
+        bold: true,
+        color: { argb: f.status === 'prioridad' ? 'FF1E7B4F' : f.status === 'descartado' ? 'FFC4242A' : 'FF92400E' },
+      };
+    });
+  }
+
+  /* ------------------------------ Conciliación --------------------------- */
+
+  const wr = wb.addWorksheet('Conciliación', { views: [{ state: 'frozen', ySplit: 3, showGridLines: false }] });
+  wr.columns = [
+    { width: 32 },
+    { width: 34 },
+    { width: 34 },
+    { width: 44 },
+    { width: 14 },
+    { width: 38 },
+    { width: 44 },
+    { width: 22 },
+    { width: 48 },
+    { width: 12 },
+    { width: 12 },
+  ];
+  styleTitle(wr, 1, 'Conciliación del expediente', 11);
+  const reconciliation = funding.reconciliation;
+  if (!reconciliation) {
+    styleSubtitle(wr, 2, 'Aún no se ha ejecutado la conciliación del expediente.', 11);
+  } else {
+    const allGaps = reconciliation.byFunder.flatMap((bf) => bf.alignment);
+    const cumple = allGaps.filter((g) => g.status === 'cumple').length;
+    const coverage = allGaps.length > 0 ? cumple / allGaps.length : 0;
+    styleSubtitle(
+      wr,
+      2,
+      `Actualizada el ${formatRunDate(reconciliation.lastRunAt)} · Cobertura ${formatPct(coverage, 0)} (${cumple} de ${allGaps.length} criterios cumplen con evidencia) · Solo propuestas: las mejoras no modifican el expediente y requieren revisión humana`,
+      11,
+    );
+    headerRow(wr, 3, [
+      'Financiador',
+      'Criterio',
+      'Requisito',
+      'Evidencia en el expediente',
+      'Estado',
+      'Brecha',
+      'Mejora propuesta (no aplicada)',
+      'Sección sugerida',
+      'Texto sugerido',
+      'Impacto',
+      'Esfuerzo',
+    ]);
+    for (const bf of reconciliation.byFunder) {
+      const funder = funding.funders.find((f) => f.id === bf.funderId);
+      for (const gap of bf.alignment) {
+        const row = wr.addRow([
+          funder?.name ?? bf.funderId,
+          gap.criterionLabel,
+          gap.requirement,
+          gap.projectEvidence,
+          gap.status === 'cumple'
+            ? 'Cumple'
+            : gap.status === 'parcial'
+              ? 'Parcial'
+              : gap.status === 'no cumple'
+                ? 'No cumple'
+                : 'Sin evidencia',
+          gap.gap,
+          gap.improvement.action,
+          improvementSectionLabel(gap.improvement.section),
+          gap.improvement.suggestedText,
+          gap.improvement.impact,
+          gap.improvement.effort,
+        ]);
+        row.eachCell((cell) => bodyCell(cell));
+        row.getCell(1).font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: INK } };
+        row.getCell(2).font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: INK } };
+      }
+    }
+
+    let rr = wr.rowCount + 2;
+    styleSection(wr, rr++, 'Mejoras rápidas', 11);
+    headerRow(wr, rr++, ['Acción', 'Sección sugerida', 'Impacto', 'Esfuerzo', 'Sirve a', '', '', '', '', '', '']);
+    for (const w of reconciliation.quickWins) {
+      const names = w.funderIds
+        .map((id) => funding.funders.find((f) => f.id === id)?.name)
+        .filter(Boolean)
+        .join(', ');
+      const row = wr.getRow(rr++);
+      row.getCell(1).value = w.action;
+      row.getCell(2).value = improvementSectionLabel(w.section);
+      row.getCell(3).value = w.impact;
+      row.getCell(4).value = w.effort;
+      row.getCell(5).value = names || 'Varios financiadores';
+      for (let c = 1; c <= 5; c += 1) bodyCell(row.getCell(c));
+      wr.mergeCells(row.number, 5, row.number, 11);
+    }
+
+    if (reconciliation.missingEvidence.length > 0) {
+      rr += 1;
+      styleSection(wr, rr++, 'Evidencia faltante', 11);
+      reconciliation.missingEvidence.forEach((item, i) => {
+        const row = wr.getRow(rr++);
+        row.getCell(1).value = `${i + 1}. ${item}`;
+        bodyCell(row.getCell(1));
+        wr.mergeCells(row.number, 1, row.number, 11);
+      });
+    }
+  }
+
+  /* --------------------------------- DOFA -------------------------------- */
+
+  const wd = wb.addWorksheet('DOFA', { views: [{ showGridLines: false }] });
+  wd.columns = [{ width: 22 }, { width: 46 }, { width: 46 }, { width: 42 }];
+  styleTitle(wd, 1, 'DOFA de financiación', 4);
+  const dofa: Dofa | null = funding.dofa;
+  if (!dofa) {
+    styleSubtitle(wd, 2, 'Aún no se ha generado la DOFA.', 4);
+  } else {
+    styleSubtitle(
+      wd,
+      2,
+      dofa.lastRunAt
+        ? `Generada el ${formatRunDate(dofa.lastRunAt)} · Insumo para el analista: las acciones y el plan son recomendaciones sujetas a revisión humana`
+        : 'Insumo para el analista: las acciones y el plan son recomendaciones sujetas a revisión humana',
+      4,
+    );
+    let dr = 4;
+    styleSection(wd, dr++, 'Matriz DOFA', 4);
+    headerRow(wd, dr++, ['Fortalezas (F)', 'Debilidades (D)', 'Oportunidades (O)', 'Amenazas (A)']);
+    const quadrants: DofaItem[][] = [dofa.strengths, dofa.weaknesses, dofa.opportunities, dofa.threats];
+    const maxRows = Math.max(1, ...quadrants.map((q) => q.length));
+    for (let i = 0; i < maxRows; i += 1) {
+      const cells = quadrants.map((q) => {
+        const item = q[i];
+        if (!item) return '';
+        return [
+          `• ${item.statement}`,
+          `Evidencia: ${item.evidence}`,
+          `Acción sugerida: ${item.action}`,
+          `Prioridad: ${item.priority}${item.source ? ` · Fuente: ${item.source}` : ''}`,
+        ].join('\n');
+      });
+      const row = wd.addRow(cells);
+      row.eachCell((cell) => bodyCell(cell));
+    }
+
+    dr = wd.rowCount + 2;
+    styleSection(wd, dr++, 'Estrategias cruzadas', 4);
+    headerRow(wd, dr++, ['Tipo', 'Estrategia', 'Acciones', '']);
+    wd.mergeCells(dr - 1, 3, dr - 1, 4);
+    for (const s of dofa.strategies) {
+      const row = wd.getRow(dr++);
+      row.getCell(1).value = s.type;
+      row.getCell(2).value = s.statement;
+      row.getCell(3).value = s.actions.map((a) => `• ${a}`).join('\n');
+      for (let c = 1; c <= 4; c += 1) bodyCell(row.getCell(c));
+      row.getCell(1).font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: ACCENT } };
+      wd.mergeCells(row.number, 3, row.number, 4);
+    }
+
+    dr += 1;
+    styleSection(wd, dr++, 'Plan de acción 30 / 60 / 90 días', 4);
+    headerRow(wd, dr++, ['Horizonte', 'Acción', 'Responsable sugerido', 'Resultado esperado']);
+    for (const p of dofa.plan) {
+      const row = wd.addRow([p.horizon, p.action, p.owner, p.result]);
+      row.eachCell((cell) => bodyCell(cell));
+      row.getCell(1).font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: INK } };
+    }
+
+    if (dofa.openQuestions.length > 0) {
+      dr = wd.rowCount + 2;
+      styleSection(wd, dr++, 'Preguntas abiertas para el analista', 4);
+      dofa.openQuestions.forEach((q, i) => {
+        const row = wd.getRow(dr++);
+        row.getCell(1).value = `${i + 1}. ${q}`;
+        bodyCell(row.getCell(1));
+        wd.mergeCells(row.number, 1, row.number, 4);
+      });
+    }
+  }
+
   // Anchos y ajustes de impresión
-  for (const sheet of [ws, wa, wi, wt, wl, wact, wc, wp, wm]) {
+  for (const sheet of [ws, wa, wi, wt, wl, wact, wc, wp, wm, wf, wr, wd]) {
     sheet.pageSetup = {
       orientation: 'landscape',
       paperSize: 9,

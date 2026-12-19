@@ -222,3 +222,205 @@ export const summaryJsonSchema: S = obj({
     risks: arr(str('Riesgo y su medida de mitigación.'), 'Entre 3 y 5 riesgos.', 3, 5),
   }),
 });
+
+/* ------------------------------ Financiación ----------------------------- */
+
+/** Las 11 dimensiones de encaje; el orden y los ids son fijos. */
+const fitDimensionDescriptions: Record<string, string> = {
+  thesis: 'Alineación temática con la tesis o prioridades del financiador.',
+  eligibility: 'Elegibilidad legal y geográfica.',
+  stage: 'Etapa y madurez del proyecto frente a lo que financia el fondo.',
+  ticket: 'Monto del proyecto frente al ticket del fondo.',
+  instrument: 'Compatibilidad del instrumento financiero (subvención, crédito, equity...).',
+  cofinancing: 'Cofinanciamiento o contrapartida exigida o valorada.',
+  impact: 'Calidad de indicadores, línea base y medición de impacto.',
+  sustainability: 'Sostenibilidad financiera después del financiamiento.',
+  capacity: 'Capacidad institucional y de ejecución.',
+  safeguards: 'Salvaguardas ambientales, sociales, de género y protección.',
+  timeline: 'Plazos, convocatoria vigente y documentos exigidos.',
+};
+
+const fitJsonSchema = obj({
+  ratings: arr(
+    obj({
+      id: en(Object.keys(fitDimensionDescriptions), 'Id exacto de la dimensión evaluada.'),
+      rating: int(
+        'Calificación entera de 0 a 3: 0 sin evidencia o incompatible, 1 bajo, 2 medio, 3 alto.',
+        0,
+        3,
+      ),
+      note: str('Evidencia concreta del perfil o de la fuente que sustenta la calificación.'),
+    }),
+    'Las 11 dimensiones de encaje, cada una exactamente una vez.',
+  ),
+  blockers: arr(
+    str('Requisito de elegibilidad incumplido (solo si es un impedimento duro).'),
+    'Lista vacía si no hay impedimentos duros; máximo 4.',
+  ),
+  confidence: en(['Alta', 'Media', 'Baja'], 'Confianza de la evaluación según calidad de fuentes.'),
+  rationale: str('Justificación breve del encaje global (2 o 3 frases).'),
+});
+
+const ticketJsonSchema = obj({
+  min: str('Monto mínimo como número sin separadores ni símbolo; cadena vacía si no consta en la fuente.'),
+  max: str('Monto máximo como número sin separadores ni símbolo; cadena vacía si no consta en la fuente.'),
+  currency: str('Código ISO de la moneda original (USD, EUR, COP...); vacío si no hay monto.'),
+});
+
+const criterionJsonSchema = obj({
+  label: str('Nombre corto del criterio de evaluación (2 a 5 palabras).'),
+  requirement: str('Qué exige o valora el financiador, concreto y verificable.'),
+  evidenceRequired: str('Evidencia documental o del expediente que permite demostrarlo.'),
+  weight: num('Peso relativo orientativo entre 0.05 y 0.3 (sin normalizar).'),
+});
+
+const funderTypeValues = [
+  'Cooperación',
+  'Multilateral',
+  'Público',
+  'Filantropía',
+  'Banca de desarrollo',
+  'VC impacto',
+  'Aceleradora',
+];
+
+const webFunderJsonSchema = obj({
+  name: str('Nombre oficial del financiador o programa.'),
+  type: en(funderTypeValues, 'Tipo de financiador.'),
+  country: str('País de origen o sede del financiador.'),
+  region: str('Cobertura geográfica (país, Latinoamérica, Global...).'),
+  website: str('Sitio web oficial de la convocatoria o del financiador (URL de una fuente citada).'),
+  thesis: str('Tesis de inversión o prioridades de evaluación del fondo según la fuente (2 o 3 frases).'),
+  thesisBasis: en(['declarada', 'inferida'], 'Si la tesis está declarada en la fuente o inferida de ella.'),
+  focusAreas: arr(str('Área temática prioritaria.'), 'Entre 1 y 5 áreas temáticas.'),
+  instruments: arr(str('Instrumento financiero (Subvención, Crédito, Equity...).'), 'Entre 1 y 4 instrumentos.'),
+  ticket: ticketJsonSchema,
+  deadline: str('Fecha o periodo de convocatoria SOLO si consta en la fuente; cadena vacía si no consta.'),
+  eligibility: arr(str('Requisito de elegibilidad.'), 'Entre 1 y 5 requisitos.'),
+  documents: arr(str('Documento exigido.'), 'Entre 1 y 6 documentos.'),
+  sourceIndexes: arr(
+    int('Número de la fuente citada (1, 2, 3... tal como aparece en la lista numerada).'),
+    'Entre 1 y 4 índices de las fuentes que sustentan esta ficha.',
+  ),
+  criteria: arr(criterionJsonSchema, 'Entre 3 y 6 criterios de evaluación.', 2, 6),
+  fit: fitJsonSchema,
+});
+
+export const catalogAssessmentsJsonSchema: S = obj({
+  assessments: arr(
+    obj({
+      catalogId: str('Id exacto del candidato del catálogo (por ejemplo cat-aecid-co).'),
+      fit: fitJsonSchema,
+    }),
+    'Una evaluación de encaje por cada candidato recibido, sin omitir ninguno.',
+  ),
+});
+
+export const webFundersJsonSchema: S = obj({
+  funders: arr(
+    webFunderJsonSchema,
+    'Financiadores extraídos de las fuentes citadas; máximo 8. No inventes fichas sin fuente.',
+  ),
+});
+
+export const thesesJsonSchema: S = obj({
+  theses: arr(
+    obj({
+      funderId: str('Id exacto del financiador recibido.'),
+      thesis: str('Tesis de inversión o lineamientos de evaluación priorizados y aterrizados al proyecto.'),
+      thesisBasis: en(['declarada', 'inferida'], 'Si la tesis está declarada en las fuentes o inferida de ellas.'),
+      focusAreas: arr(str('Área temática prioritaria.'), 'Entre 1 y 5 áreas temáticas.'),
+      instruments: arr(str('Instrumento financiero compatible.'), 'Entre 1 y 4 instrumentos.'),
+      criteria: arr(criterionJsonSchema, 'Entre 3 y 6 criterios de evaluación.', 2, 6),
+      documents: arr(str('Documento exigido.'), 'Entre 1 y 6 documentos.'),
+      fit: fitJsonSchema,
+    }),
+    'Una entrada por cada financiador recibido.',
+  ),
+});
+
+const improvementSectionValues = [
+  'resumen',
+  'marco-logico',
+  'actividades',
+  'cronograma',
+  'presupuesto',
+  'involucrados',
+];
+const impactEffortValues = ['Alto', 'Medio', 'Bajo'];
+
+export const reconcileJsonSchema: S = obj({
+  funders: arr(
+    obj({
+      funderId: str('Id exacto del financiador.'),
+      alignment: arr(
+        obj({
+          criterionId: str('Id exacto del criterio del financiador.'),
+          criterionLabel: str('Etiqueta del criterio.'),
+          requirement: str('Qué exige el criterio (resumen fiel).'),
+          projectEvidence: str('Evidencia concreta hallada en el expediente o "Sin evidencia en el expediente".'),
+          status: en(['cumple', 'parcial', 'no cumple', 'sin evidencia'], 'Estado frente al criterio.'),
+          gap: str('Brecha concreta; cadena vacía si cumple plenamente.'),
+          improvement: obj({
+            action: str('Acción de mejora propuesta (no aplicada).'),
+            section: en(improvementSectionValues, 'Sección del expediente donde se sugiere el ajuste.'),
+            suggestedText: str('Texto sugerido listo para revisar y adoptar por el analista.'),
+            impact: en(impactEffortValues, 'Impacto esperado en la elegibilidad o el puntaje.'),
+            effort: en(impactEffortValues, 'Esfuerzo estimado de implementación.'),
+          }),
+        }),
+        'Entre 2 y 6 criterios evaluados para este financiador.',
+      ),
+      tailoredSummary: str('Síntesis de cómo el proyecto responde a la tesis del financiador (2 o 3 frases).'),
+      cofinancingNotes: arr(str('Nota de cofinanciamiento o contrapartida.'), 'Hasta 4 notas.'),
+    }),
+    'Una entrada por cada financiador evaluado.',
+  ),
+  quickWins: arr(
+    obj({
+      action: str('Mejora de alto impacto y bajo esfuerzo.'),
+      section: en(improvementSectionValues, 'Sección del expediente donde aplicarla.'),
+      impact: en(impactEffortValues, 'Impacto esperado.'),
+      effort: en(impactEffortValues, 'Esfuerzo estimado.'),
+      funderIds: arr(str('Id exacto de un financiador al que sirve la mejora.'), 'Entre 1 y 4 financiadores.'),
+    }),
+    'Entre 2 y 5 mejoras rápidas.',
+  ),
+  missingEvidence: arr(
+    str('Evidencia o soporte ausente en el expediente y necesario para postular.'),
+    'Entre 2 y 8 evidencias faltantes.',
+  ),
+});
+
+const dofaItemJsonSchema = obj({
+  statement: str('Afirmación concreta (fortaleza, debilidad, oportunidad o amenaza).'),
+  evidence: str('Evidencia verificable del expediente o del radar de financiadores.'),
+  priority: en(impactEffortValues, 'Prioridad.'),
+  action: str('Acción sugerida para potenciarla o mitigarla.'),
+  source: str('Referencia breve: sección del expediente o nombre del financiador.'),
+});
+
+export const dofaJsonSchema: S = obj({
+  strengths: arr(dofaItemJsonSchema, 'Entre 3 y 5 fortalezas.', 2, 6),
+  weaknesses: arr(dofaItemJsonSchema, 'Entre 3 y 5 debilidades.', 2, 6),
+  opportunities: arr(dofaItemJsonSchema, 'Entre 3 y 5 oportunidades.', 2, 6),
+  threats: arr(dofaItemJsonSchema, 'Entre 2 y 4 amenazas.', 2, 6),
+  strategies: arr(
+    obj({
+      type: en(['FO', 'FA', 'DO', 'DA'], 'Tipo de estrategia cruzada.'),
+      statement: str('Estrategia cruzada (una frase).'),
+      actions: arr(str('Acción concreta de la estrategia.'), 'Entre 2 y 4 acciones.', 1, 4),
+    }),
+    'Al menos una estrategia de cada tipo FO, FA, DO y DA.',
+  ),
+  plan: arr(
+    obj({
+      horizon: en(['30 días', '60 días', '90 días'], 'Horizonte de tiempo.'),
+      action: str('Acción prioritaria.'),
+      owner: str('Rol responsable (analista, equipo formulador, dirección...).'),
+      result: str('Entregable o resultado verificable.'),
+    }),
+    'Entre 4 y 8 acciones distribuidas en 30, 60 y 90 días.',
+  ),
+  openQuestions: arr(str('Pregunta abierta para validar con el equipo o el financiador.'), 'Entre 2 y 5 preguntas.'),
+});

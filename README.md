@@ -1,6 +1,6 @@
 # Progresio
 
-Aplicación web en español que automatiza el diseño de proyectos de inversión con **Marco Lógico** e inteligencia artificial (Google Gemini). A partir de dos campos iniciales, la IA propone cuatro alternativas novedosas; al elegir una, construye de forma autónoma la matriz de involucrados, los árboles de problemas y soluciones, la matriz de marco lógico, las actividades, el cronograma, el presupuesto y el resumen ejecutivo. Todo el expediente queda editable, se guarda en la nube y se exporta a PDF, Excel y JSON.
+Aplicación web en español que automatiza el diseño de proyectos de inversión con **Marco Lógico** e inteligencia artificial (Google Gemini). A partir de dos campos iniciales, la IA propone cuatro alternativas novedosas; al elegir una, construye de forma autónoma la matriz de involucrados, los árboles de problemas y soluciones, la matriz de marco lógico, las actividades, el cronograma, el presupuesto y el resumen ejecutivo. Todo el expediente queda editable, se guarda en la nube y se exporta a PDF, Excel y JSON. Incluye un módulo opcional de **Financiación**: radar de financiadores con IA y fuentes citadas, análisis de tesis y criterios, conciliación del expediente con mejoras propuestas (sin reescribirlo) y DOFA con plan de acción para el analista.
 
 - Documento de arquitectura y especificaciones: [`ARQUITECTURA.md`](./ARQUITECTURA.md)
 - Stack: Next.js 16 (App Router) · React 19 · TypeScript · Tailwind CSS 4 · Zustand + Immer · Supabase (Auth + Postgres con RLS) · Google Gemini (`@google/genai`) · ExcelJS · Vitest.
@@ -71,12 +71,18 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=sb_publishable_...
 GEMINI_API_KEY=tu_clave_de_gemini
 GEMINI_MODEL=gemini-3-flash-preview
 GEMINI_FALLBACK_MODELS=gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-flash-latest
+FUNDING_WEB_SEARCH=on
+FUNDING_MAX_FUNDERS=8
+FUNDING_SEARCH_MODEL=
 ```
 
 - `NEXT_PUBLIC_SUPABASE_URL` y `NEXT_PUBLIC_SUPABASE_ANON_KEY`: **Project Settings → API**.
 - `GEMINI_API_KEY`: se obtiene en Google AI Studio. Se usa **solo en el servidor** (rutas `/api/...`); nunca se expone al navegador.
 - `GEMINI_MODEL`: opcional. Por defecto `gemini-3-flash-preview`. El cliente de Gemini usa `apiVersion: 'v1beta'`.
 - `GEMINI_FALLBACK_MODELS`: opcional. Lista separada por comas de modelos de respaldo; si el modelo principal está saturado (503), tarda más de 75 s o no está disponible (404), la app prueba el siguiente automáticamente. Por defecto: `gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-flash-latest`. Usa `off` para desactivarlos.
+- `FUNDING_WEB_SEARCH`: opcional. `on` (por defecto) permite el radar en modo búsqueda web con Google Search grounding. Usa `off`, `false`, `0` o `no` para desactivarlo en el servidor (el modo catálogo sigue disponible y una petición `web` responde `403`).
+- `FUNDING_MAX_FUNDERS`: opcional. Máximo de financiadores devueltos por corrida del radar; se limita a `1–12` (por defecto `8`).
+- `FUNDING_SEARCH_MODEL`: opcional. Modelo usado solo en la fase de búsqueda con grounding; vacío usa `GEMINI_MODEL`. La extracción estructurada posterior usa el cliente habitual.
 
 > **Seguridad de claves.** Si alguna clave real fue compartida por un chat o correo, rótala: genera una nueva en AI Studio / Supabase, actualiza `.env.local` y las variables de Vercel, y revoca la anterior. No subas `.env.local` a Git.
 
@@ -85,8 +91,10 @@ GEMINI_FALLBACK_MODELS=gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-fla
 ## 3. Despliegue en Vercel
 
 1. Sube el repositorio a GitHub/GitLab/Bitbucket e impórtalo en Vercel (framework detectado: Next.js; no hace falta cambiar el comando de build).
-2. En **Project Settings → Environment Variables**, agrega las cuatro variables de la sección 2.3 para Production (y opcionalmente Preview/Development).
-3. Despliega. La función de IA (`/api/ai/[stage]`) corre en Node.js con `maxDuration = 300` y la de Excel (`/api/proyectos/[id]/excel`) con `maxDuration = 60`. Cada etapa es una llamada independiente a Gemini, pero con demanda alta puede tardar entre 40 y 150 s, así que conviene mantener **Fluid Compute** activado (viene por defecto en proyectos nuevos de Vercel) para que el límite de 300 s se aplique; con el límite antiguo de 60 s las etapas lentas se cortarían.
+2. En **Project Settings → Environment Variables**, agrega las variables de la sección 2.3 (las dos de Supabase, `GEMINI_API_KEY` y las opcionales de Gemini y financiación) para Production (y opcionalmente Preview/Development).
+3. Despliega. La función de IA (`/api/ai/[stage]`) corre en Node.js con `maxDuration = 300` y la de Excel (`/api/proyectos/[id]/excel`) con `maxDuration = 60`. Cada etapa es una llamada independiente a Gemini, pero con demanda alta puede tardar entre 40 y 150 s, así que conviene mantener **Fluid Compute** activado (viene por defecto en proyectos nuevos de Vercel) para que el límite de 300 s se aplique; con el límite antiguo de 60 s las etapas lentas se cortarían. El radar web hace tres llamadas (búsqueda grounded, extracción y, si hay tiempo, evaluación del catálogo) dentro del mismo presupuesto de 300 s.
+
+> **Costo y privacidad de la búsqueda web.** Google Search grounding se factura por consulta (aprox. 5.000 consultas gratis al mes y ~US$14 por 1.000 adicionales según tu cuenta; límite de 1.500 consultas diarias) y consume cuota del proyecto de Google. En modo web solo se envía a Gemini un perfil saneado del proyecto (sector, ubicación, temas, moneda, presupuesto, duración y tipo de organización) y las consultas derivadas; nunca el brief ni textos internos. La app pide confirmación explícita antes de ejecutar la búsqueda web y permite desactivarla con `FUNDING_WEB_SEARCH=off`.
 4. Tras el primer despliegue, verifica en Supabase **Authentication → URL Configuration** que la URL de producción esté permitida como *Site URL* / *Redirect URLs*.
 
 No se usa middleware de Next.js: la protección de páginas es del lado del cliente (`useRequireAuth`) y, de forma crítica, la API valida la sesión contra Supabase en cada petición y devuelve `401` si no hay usuario; RLS impide acceder a datos de otra cuenta incluso conociendo un `id`.
@@ -101,7 +109,15 @@ No se usa middleware de Next.js: la protección de páginas es del lado del clie
 4. Todo es editable: actores, nodos de los árboles (dos niveles), indicadores, medios de verificación, supuestos, actividades, fechas y partidas presupuestarias. El autoguardado en Supabase ocurre ~0.9 s después de cada cambio.
 5. **Presupuesto**: cada partida es `cantidad × tiempo de uso (meses) × costo mensual`, en cinco categorías (talento humano, equipos, materiales, servicios y tecnologías). El subtotal, los imprevistos (porcentaje editable sobre el subtotal), el total, la participación por categoría/componente y el desembolso mensual estimado se recalculan al instante.
 6. **Resumen** (`/proyecto/[id]`): cifras clave, avance de construcción, **chequeo de coherencia** en vivo (11 verificaciones), metadatos y resumen ejecutivo editables, descarga del respaldo JSON.
-7. **Informe** (`/proyecto/[id]/informe`): informe imprimible en A4 con portada y todas las secciones, incluido presupuesto y flujo de caja. Usa “Imprimir o guardar en PDF” del navegador. La exportación a Excel (`.xlsx`, nueve hojas) está disponible desde el taller, el resumen y el informe.
+7. **Informe** (`/proyecto/[id]/informe`): informe imprimible en A4 con portada y todas las secciones, incluido presupuesto y flujo de caja. Usa “Imprimir o guardar en PDF” del navegador. La exportación a Excel (`.xlsx`, doce hojas) está disponible desde el taller, el resumen y el informe.
+8. **Financiación** (módulo opcional, disponible cuando el expediente está listo o ya tiene financiadores):
+   - **Radar** (`/proyecto/[id]/financiadores`): descubre y prioriza financiadores de los siete tipos (cooperación, multilateral, público, filantropía, banca de desarrollo, VC de impacto y aceleradoras) con cobertura global y prioridad Colombia/Latinoamérica. Funciona en modo **catálogo curado** (34 fichas semilla evaluadas por la IA) o **búsqueda web** con Google Search grounding y citas verificables; el modo web combina la extracción web con la evaluación del catálogo (híbrido). La app pide confirmación antes de ejecutar la búsqueda web (consume cuota de Google Search) y muestra las consultas y fuentes recuperadas.
+   - **Análisis de encaje**: la IA califica 11 dimensiones (0–3) con evidencia y el código calcula el puntaje 0–100; un requisito duro incumplido marca al financiador como **no elegible** independientemente del puntaje. Cada ficha conserva tesis, base de la tesis (declarada o inferida), ticket en su moneda original, plazo, requisitos, documentos, criterios y fuentes. El radar es exploratorio y no exhaustivo.
+   - **Tesis y criterios** (`/proyecto/[id]/financiadores`, corta lista): profundiza en los financiadores seleccionados o, en su defecto, en los elegibles mejor puntuados (hasta 5).
+   - **Conciliación** (`/proyecto/[id]/conciliacion`): contrasta los criterios de los financiadores del shortlist con la evidencia del expediente; cada brecha recibe una **mejora propuesta** (acción, texto sugerido, impacto, esfuerzo y sección enlazada). Las propuestas **nunca se aplican automáticamente**: el analista decide si edita el expediente.
+   - **DOFA** (`/proyecto/[id]/dofa`): fortalezas, debilidades, oportunidades y amenazas con evidencia; estrategias cruzadas FO/FA/DO/DA; plan de acción 30/60/90 días y preguntas abiertas. Es un insumo para el analista, no sustituye su juicio.
+   - **Dossier** (`/proyecto/[id]/financiacion/informe`): documento imprimible A4 con radar, perfiles, conciliación y DOFA; descarga en Markdown, Excel y respaldo JSON (que conserva financiación).
+   - Si el expediente cambia después de conciliar o generar la DOFA, la app avisa que el resultado quedó **desactualizado** (hash de base del expediente) y permite regenerarlo. Un nuevo radar o nuevas tesis limpian la conciliación y la DOFA previas.
 
 En la pantalla de proyectos (`/`) puedes **cargar un proyecto de ejemplo** completo (fixture local, sin consumir cuota de IA) para revisar la interfaz y las exportaciones, e **importar un respaldo JSON** exportado previamente; el proyecto importado recibe un id nuevo.
 
@@ -119,29 +135,33 @@ src/
       (taller)/                 Taller con barra lateral “cadena causal”
         layout.tsx  page.tsx (resumen)  alternativas/  involucrados/
         arbol-problemas/  arbol-soluciones/  marco-logico/  actividades/
-        cronograma/  presupuesto/
+        cronograma/  presupuesto/  financiadores/  conciliacion/  dofa/
       informe/                  Informe imprimible A4
+      financiacion/informe/     Dossier de financiación imprimible A4
     api/ai/[stage]/route.ts     Etapas de IA (alternatives, stakeholders, trees,
-                                logframe, activities, budget, summary)
+                                logframe, activities, budget, summary, funders,
+                                theses, reconcile, dofa)
     api/proyectos/[id]/excel/   Exportación .xlsx con ExcelJS
     globals.css                 Tokens de diseño y estilos (framed-sheet, informe, impresión)
   components/
     ui/                         Button, Field, Modal, Pill, Spinner, NumberInput, …
-    workspace/                  ProjectProvider, BuildRunner, WorkspaceShell, PageHeader, …
-    pages/                      Vistas de cada sección + ReportView
+    workspace/                  ProjectProvider, BuildRunner, FundingRunner, WorkspaceShell, PageHeader, …
+    pages/                      Vistas de cada sección + ReportView + FundingReportView
+    funding/                    Componentes compartidos de financiación (FunderCard, avisos, estado)
     charts/                     Gantt, MonthlyDisbursement, CategoryBars
   lib/
-    types.ts                    Modelo de datos canónico
+    types.ts                    Modelo de datos canónico (incluye Project.funding)
     budget.ts                   itemTotal, computeSchedule, computeBudget, computeCoherence
-    project.ts                  newProject, normalizeProject, firstPendingStage, …
+    project.ts                  newProject, normalizeProject, firstPendingStage, normalizeFunding, …
     constants.ts  format.ts  id.ts  status.ts  demo.ts
+    funding/                    catalog, profile, discovery, score, hash, dofa, sections, sources, evidence, display
     store/projectStore.ts       Zustand + Immer, rev y estado de guardado
     auth/useRequireAuth.ts      Guardia de sesión en cliente
     data/projects.ts            CRUD contra Supabase
     supabase/{client,server}.ts Clientes de navegador y servidor
     ai/                         schemas (Zod), geminiSchemas, prompts, payloads,
-                                apply (normalizadores), gemini (SDK), client
-    export/{excel,json}.ts      Generación de Excel y respaldo/restauración JSON
+                                apply (normalizadores), gemini (SDK + grounding), client
+    export/{excel,fundingMarkdown,json}.ts  Excel, dossier Markdown y respaldo/restauración JSON
 supabase/migrations/0001_init.sql
 ARQUITECTURA.md
 ```
@@ -155,6 +175,7 @@ ARQUITECTURA.md
 - Los esquemas de `src/lib/ai/geminiSchemas.ts` evitan rangos numéricos (`minimum`/`maximum`) y límites de longitud anidados en las etapas con arreglos grandes (actividades y presupuesto): Gemini rechaza con error 400 los esquemas que generan demasiados estados en su gramática de salida estructurada. Los rangos se indican en las descripciones y se validan y recortan con Zod/normalizadores al recibir la respuesta.
 - Los normalizadores de `src/lib/ai/apply.ts` traducen la salida a los identificadores internos (`alt-1…4`, `s1…`, `c1`, `c1.1`, `comp-1`, `C1`, `act-…`, `bi-…`) y resuelven referencias por código: las actividades llegan con el código del componente (`C1`, `C2`) y se remapean a su `id` real; al regenerar el marco lógico se conserva la relación actividad→componente por código; al regenerar actividades se conservan las partidas de actividades con el mismo nombre.
 - Las claves de Gemini y Supabase (servidor) nunca se envían al navegador. Los errores de la API se devuelven en español con códigos HTTP claros.
+- **Financiación:** las etapas `funders`, `theses`, `reconcile` y `dofa` usan el mismo endpoint. El modo catálogo evalúa fichas semilla con la IA y calcula el encaje en código (`computeFit`, 0–100). El modo web hace una búsqueda grounded con Google Search, normaliza las fuentes citadas y luego una extracción estructurada; una ficha sin índice de fuente real se descarta (`normalizeWebFunders`), y se fusiona con la evaluación del catálogo curado deduplicando por nombre/dominio (`mergeFunders`). La conciliación valida referencias a financiadores y criterios existentes y devuelve solo propuestas; la frescura se controla con un hash del expediente (`projectBasisHash`). La DOFA asigna ids estables por cuadrante y normaliza prioridades.
 
 ## 7. Pruebas
 
@@ -170,8 +191,9 @@ Cubren:
 - `computeCoherence`: proyecto de ejemplo completo y detección de fallas (responsables, árboles, partidas, presupuesto, ausencia de actividades).
 - Normalizadores de IA: alternativas, involucrados, árboles, actividades (resolución de componente y códigos), presupuesto (códigos desconocidos, meses fuera de rango, valores negativos) y `applyBuildStage` (remapeos y preservación de partidas).
 - Respaldo JSON: restauración con id nuevo, formato sin envoltorio y rechazo de archivos inválidos.
-- Excel: generación de un `.xlsx` válido con las nueve hojas, tanto con el proyecto de ejemplo como con un expediente vacío.
+- Excel: generación de un `.xlsx` válido con las doce hojas del expediente, incluidas `Financiadores`, `Conciliación` y `DOFA`, tanto con el proyecto de ejemplo como con un expediente vacío.
 - Selección de modelos de IA: principal, respaldos por defecto, lista propia y desactivación con `off`.
+- Financiación (`funding.test.ts`): encaje determinista 0–100, requisitos duros, ranking y shortlist; perfil saneado y consultas sin textos del brief; normalizadores de catálogo y web (anti-alucinación, índices de fuente, deduplicación); tesis, conciliación y DOFA; reparación de etapas interrumpidas y proyectos antiguos sin `funding`; frescura por hash; aplicación de etapas; respaldo JSON y dossier Markdown.
 
 ### Pruebas de integración con Gemini (opcionales)
 
@@ -198,3 +220,4 @@ Verifican que Gemini devuelva JSON válido para todas las etapas, que los normal
 - **Tiempo de respuesta de la IA**: cada etapa hace una llamada a Gemini con un máximo de 75 s por intento y 240 s en total (la ruta declara `maxDuration = 300`); si un modelo falla por saturación o lentitud se rota al siguiente antes de agotar el tiempo. En local no hay límite de plataforma; en Vercel conviene mantener Fluid Compute activado.
 - **ExcelJS** se ejecuta solo en el servidor (`serverExternalPackages`) para evitar problemas de empaquetado.
 - **Diseño**: sistema visual “framed-sheet” con tipografía IBM Plex Sans / Plex Mono, sin sombras ni degradados, color reservado a datos y a la acción primaria; navegación lateral en escritorio y cajón en móvil (< 1024 px).
+- **Financiación**: el radar es exploratorio y no exhaustivo; la búsqueda web depende de la disponibilidad y cuota de Google Search grounding, y en modo catálogo el universo se limita a las 34 fichas curadas. Los montos se conservan en su moneda original sin conversión. Las mejoras de conciliación son propuestas y nunca modifican el expediente automáticamente; el analista es un revisor humano externo y no hay roles nuevos. La búsqueda web requiere `FUNDING_WEB_SEARCH` activo y confirmación explícita del usuario.

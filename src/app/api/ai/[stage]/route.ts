@@ -1,51 +1,82 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/supabase/server';
-import { AiError, generateStructured } from '@/lib/ai/gemini';
+import { AiError, generateGrounded, generateStructured } from '@/lib/ai/gemini';
 import {
   activitiesJsonSchema,
   alternativesJsonSchema,
   budgetJsonSchema,
+  catalogAssessmentsJsonSchema,
+  dofaJsonSchema,
   logframeJsonSchema,
+  reconcileJsonSchema,
   stakeholdersJsonSchema,
   summaryJsonSchema,
+  thesesJsonSchema,
   treesJsonSchema,
+  webFundersJsonSchema,
 } from '@/lib/ai/geminiSchemas';
 import {
   activitiesResponseSchema,
   alternativesResponseSchema,
   budgetResponseSchema,
+  catalogAssessmentsResponseSchema,
+  dofaResponseSchema,
   logframeResponseSchema,
+  reconcileResponseSchema,
   stakeholdersResponseSchema,
   summaryResponseSchema,
+  thesesResponseSchema,
   treesResponseSchema,
+  webFundersResponseSchema,
 } from '@/lib/ai/schemas';
 import {
   buildActivitiesPrompt,
   buildAlternativesPrompt,
   buildBudgetPrompt,
+  buildCatalogAssessmentPrompt,
+  buildDofaPrompt,
+  buildFundingSearchPrompt,
   buildLogframePrompt,
+  buildReconcilePrompt,
   buildStakeholdersPrompt,
   buildSummaryPrompt,
+  buildThesesPrompt,
   buildTreesPrompt,
+  buildWebExtractionPrompt,
 } from '@/lib/ai/prompts';
 import {
+  mergeFunders,
   normalizeActivities,
   normalizeAlternatives,
   normalizeBudget,
+  normalizeCatalogFunders,
+  normalizeDofa,
   normalizeLogframe,
+  normalizeReconciliation,
   normalizeStakeholders,
   normalizeSummary,
+  normalizeTheses,
   normalizeTrees,
+  normalizeWebFunders,
 } from '@/lib/ai/apply';
 import type {
   ActivitiesPayload,
   AlternativesPayload,
   BudgetPayload,
+  DofaPayload,
+  FundersPayload,
   LogframePayload,
+  ReconcilePayload,
   StakeholdersPayload,
   SummaryPayload,
+  ThesesPayload,
   TreesPayload,
 } from '@/lib/ai/payloads';
+import { FUNDER_CATALOG } from '@/lib/funding/catalog';
+import { selectCatalogCandidates } from '@/lib/funding/discovery';
+import { buildSearchQueries } from '@/lib/funding/profile';
+import { dedupeSources, normalizeSource } from '@/lib/funding/sources';
+import type { Funder, FunderSource } from '@/lib/types';
 
 export const runtime = 'nodejs';
 // Cada etapa llama a Gemini una vez; con demanda alta puede tardar más de 60 s.
@@ -53,11 +84,34 @@ export const runtime = 'nodejs';
 export const maxDuration = 300;
 export const dynamic = 'force-dynamic';
 
-const STAGES = ['alternatives', 'stakeholders', 'trees', 'logframe', 'activities', 'budget', 'summary'] as const;
+const STAGES = [
+  'alternatives',
+  'stakeholders',
+  'trees',
+  'logframe',
+  'activities',
+  'budget',
+  'summary',
+  'funders',
+  'theses',
+  'reconcile',
+  'dofa',
+] as const;
 type Stage = (typeof STAGES)[number];
 
 function isStage(value: string): value is Stage {
   return (STAGES as readonly string[]).includes(value);
+}
+
+function maxFunders(): number {
+  const n = Number(process.env.FUNDING_MAX_FUNDERS);
+  if (!Number.isFinite(n)) return 8;
+  return Math.min(12, Math.max(1, Math.round(n)));
+}
+
+function webSearchEnabled(): boolean {
+  const raw = (process.env.FUNDING_WEB_SEARCH ?? '').trim().toLowerCase();
+  return !['off', 'false', '0', 'no'].includes(raw);
 }
 
 function badRequest(message: string) {
@@ -208,6 +262,175 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
           zod: summaryResponseSchema,
         });
         return NextResponse.json({ data: { summary: normalizeSummary(res) } });
+      }
+
+      case 'funders': {
+        const payload = body as FundersPayload;
+        if (
+          !payload.profile ||
+          !payload.context ||
+          !payload.filters ||
+          !Array.isArray(payload.profile.focusAreas) ||
+          !Array.isArray(payload.filters.types)
+        ) {
+          return badRequest('Falta el perfil o los filtros del radar de financiadores.');
+        }
+        if (payload.mode !== 'catalog' && payload.mode !== 'web') {
+          return badRequest('Modo de búsqueda de financiadores inválido.');
+        }
+        const max = maxFunders();
+        const candidates = selectCatalogCandidates(FUNDER_CATALOG, payload.profile, payload.filters, max);
+        const now = new Date().toISOString();
+
+        if (payload.mode === 'catalog') {
+          if (candidates.length === 0) {
+            return NextResponse.json(
+              {
+                error:
+                  'Ningún fondo del catálogo coincide con los filtros. Amplía la cobertura geográfica o los tipos de financiador.',
+              },
+              { status: 404 },
+            );
+          }
+          const res = await generateStructured({
+            ...buildCatalogAssessmentPrompt(payload, candidates),
+            jsonSchema: catalogAssessmentsJsonSchema,
+            zod: catalogAssessmentsResponseSchema,
+          });
+          const funders = normalizeCatalogFunders(res, candidates);
+          if (funders.length === 0) {
+            throw new AiError('La IA no devolvió evaluación para los candidatos del catálogo.', 502);
+          }
+          return NextResponse.json({
+            data: {
+              funders,
+              research: { lastRunAt: now, mode: 'catalog', queries: [], sources: [] },
+            },
+          });
+        }
+
+        if (!webSearchEnabled()) {
+          return NextResponse.json(
+            {
+              error:
+                'La búsqueda web está desactivada en este servidor. Usa el catálogo curado o habilita FUNDING_WEB_SEARCH.',
+            },
+            { status: 403 },
+          );
+        }
+
+        const started = Date.now();
+        const queries = buildSearchQueries(payload.profile, payload.filters);
+        const grounded = await generateGrounded({
+          ...buildFundingSearchPrompt(payload.profile, payload.filters),
+          model: process.env.FUNDING_SEARCH_MODEL?.trim() || undefined,
+        });
+        const groundedSources: FunderSource[] = dedupeSources(
+          grounded.sources.map((s) => normalizeSource({ title: s.title, url: s.url, accessedAt: now })),
+        );
+        if (groundedSources.length === 0) {
+          throw new AiError(
+            'La búsqueda web no devolvió fuentes citables. Inténtalo de nuevo o usa el catálogo curado.',
+            502,
+          );
+        }
+        const extraction = await generateStructured({
+          ...buildWebExtractionPrompt(payload, groundedSources, grounded.text),
+          jsonSchema: webFundersJsonSchema,
+          zod: webFundersResponseSchema,
+        });
+        const webFunders = normalizeWebFunders(extraction, groundedSources, now, max);
+        const warnings: string[] = [];
+        if (webFunders.length === 0) {
+          warnings.push('La búsqueda web no produjo fichas con fuente verificable.');
+        }
+
+        // Híbrido: además de la búsqueda web se evalúa el shortlist del catálogo curado.
+        let catalogFunders: Funder[] = [];
+        const elapsed = Date.now() - started;
+        if (candidates.length > 0 && elapsed < 120_000) {
+          try {
+            const res = await generateStructured({
+              ...buildCatalogAssessmentPrompt(payload, candidates),
+              jsonSchema: catalogAssessmentsJsonSchema,
+              zod: catalogAssessmentsResponseSchema,
+            });
+            catalogFunders = normalizeCatalogFunders(res, candidates);
+          } catch (err) {
+            console.warn(
+              '[api/ai] evaluación híbrida de catálogo falló:',
+              err instanceof Error ? err.message.slice(0, 200) : err,
+            );
+            warnings.push('No se pudo evaluar el catálogo curado en esta corrida; se muestran solo los resultados web.');
+          }
+        } else if (candidates.length > 0) {
+          warnings.push('Se omitió el catálogo curado por tiempo; se muestran solo los resultados web.');
+        }
+        const funders = mergeFunders(webFunders, catalogFunders);
+        if (funders.length === 0) {
+          throw new AiError(
+            'No se obtuvieron financiadores con fuente verificable. Ajusta los filtros o inténtalo de nuevo.',
+            502,
+          );
+        }
+        const warning = warnings.length > 0 ? warnings.join(' ') : undefined;
+        return NextResponse.json({
+          data: {
+            funders,
+            research: {
+              lastRunAt: now,
+              mode: 'web',
+              queries: grounded.queries.length > 0 ? grounded.queries : queries,
+              sources: groundedSources,
+              ...(warning ? { warning } : {}),
+            },
+          },
+        });
+      }
+
+      case 'theses': {
+        const payload = body as ThesesPayload;
+        if (!payload.context || !Array.isArray(payload.funders) || payload.funders.length === 0) {
+          return badRequest('Faltan el expediente o los financiadores seleccionados.');
+        }
+        const res = await generateStructured({
+          ...buildThesesPrompt(payload),
+          jsonSchema: thesesJsonSchema,
+          zod: thesesResponseSchema,
+        });
+        const funders = normalizeTheses(res, payload.funders);
+        if (funders.length === 0) {
+          throw new AiError('La IA no devolvió análisis para los financiadores seleccionados.', 502);
+        }
+        return NextResponse.json({ data: { funders } });
+      }
+
+      case 'reconcile': {
+        const payload = body as ReconcilePayload;
+        if (!payload.context || !Array.isArray(payload.funders) || payload.funders.length === 0) {
+          return badRequest('Faltan el expediente o los financiadores a conciliar.');
+        }
+        const res = await generateStructured({
+          ...buildReconcilePrompt(payload),
+          jsonSchema: reconcileJsonSchema,
+          zod: reconcileResponseSchema,
+        });
+        const reconciliation = normalizeReconciliation(res, payload.funders);
+        if (reconciliation.byFunder.length === 0) {
+          throw new AiError('La IA no devolvió una conciliación válida para los financiadores.', 502);
+        }
+        return NextResponse.json({ data: { reconciliation } });
+      }
+
+      case 'dofa': {
+        const payload = body as DofaPayload;
+        if (!payload.context) return badRequest('Falta el expediente para elaborar la DOFA.');
+        const res = await generateStructured({
+          ...buildDofaPrompt(payload),
+          jsonSchema: dofaJsonSchema,
+          zod: dofaResponseSchema,
+        });
+        return NextResponse.json({ data: { dofa: normalizeDofa(res) } });
       }
     }
   } catch (err) {

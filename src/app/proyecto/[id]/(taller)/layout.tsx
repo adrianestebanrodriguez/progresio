@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import { useParams } from 'next/navigation';
 import { ProjectProvider } from '@/components/workspace/ProjectProvider';
 import { BuildRunner } from '@/components/workspace/BuildRunner';
+import { FundingRunner } from '@/components/workspace/FundingRunner';
 import { WorkspaceShell } from '@/components/workspace/WorkspaceShell';
 
 export default function TallerLayout({ children }: { children: ReactNode }) {
@@ -12,7 +13,9 @@ export default function TallerLayout({ children }: { children: ReactNode }) {
   return (
     <ProjectProvider id={id}>
       <BuildRunner>
-        <WorkspaceShell>{children}</WorkspaceShell>
+        <FundingRunner>
+          <WorkspaceShell>{children}</WorkspaceShell>
+        </FundingRunner>
       </BuildRunner>
     </ProjectProvider>
   );

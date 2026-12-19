@@ -1,8 +1,10 @@
 import { z } from 'zod';
 import type { BudgetCategory } from '../types';
+import { FIT_DIMENSIONS } from '../funding/score';
 
 const text = () => z.string().trim().min(1);
 const textList = (min: number, max: number) => z.array(text()).min(min).max(max);
+const fitDimensionEnum = z.enum(FIT_DIMENSIONS.map((d) => d.id) as [string, ...string[]]);
 
 /** Entero dentro de un rango; si el modelo se sale del rango se recorta en vez de rechazar. */
 const intIn = (min: number, max: number) =>
@@ -176,6 +178,194 @@ export const summaryResponseSchema = z.object({
   }),
 });
 
+/* ------------------------------ Financiación ----------------------------- */
+
+const fitOutputSchema = z.object({
+  ratings: z
+    .array(
+      z.object({
+        id: fitDimensionEnum,
+        rating: intIn(0, 3),
+        note: text(),
+      }),
+    )
+    .min(1)
+    .max(FIT_DIMENSIONS.length),
+  blockers: z.array(text()).max(4),
+  confidence: z.enum(['Alta', 'Media', 'Baja']),
+  rationale: text(),
+});
+
+const ticketOutputSchema = z.object({
+  min: z.string(),
+  max: z.string(),
+  currency: z.string(),
+});
+
+const criterionOutputSchema = z.object({
+  label: text(),
+  requirement: text(),
+  evidenceRequired: text(),
+  weight: z.number().min(0).max(1),
+});
+
+const funderTypeSchema = z.enum([
+  'Cooperación',
+  'Multilateral',
+  'Público',
+  'Filantropía',
+  'Banca de desarrollo',
+  'VC impacto',
+  'Aceleradora',
+]);
+
+export const catalogAssessmentsResponseSchema = z.object({
+  assessments: z
+    .array(
+      z.object({
+        catalogId: text(),
+        fit: fitOutputSchema,
+      }),
+    )
+    .min(1)
+    .max(12),
+});
+
+const webFunderOutputSchema = z.object({
+  name: text(),
+  type: funderTypeSchema,
+  country: text(),
+  region: text(),
+  website: z.string(),
+  thesis: text(),
+  thesisBasis: z.enum(['declarada', 'inferida']),
+  focusAreas: textList(1, 5),
+  instruments: textList(1, 4),
+  ticket: ticketOutputSchema,
+  deadline: z.string(),
+  eligibility: textList(1, 5),
+  documents: textList(1, 6),
+  sourceIndexes: z.array(intIn(1, 60)).min(1).max(4),
+  criteria: z.array(criterionOutputSchema).min(2).max(6),
+  fit: fitOutputSchema,
+});
+
+export const webFundersResponseSchema = z.object({
+  funders: z.array(webFunderOutputSchema).min(1).max(12),
+});
+
+export const thesesResponseSchema = z.object({
+  theses: z
+    .array(
+      z.object({
+        funderId: text(),
+        thesis: text(),
+        thesisBasis: z.enum(['declarada', 'inferida']),
+        focusAreas: textList(1, 5),
+        instruments: textList(1, 4),
+        criteria: z.array(criterionOutputSchema).min(2).max(6),
+        documents: textList(1, 6),
+        fit: fitOutputSchema,
+      }),
+    )
+    .min(1)
+    .max(6),
+});
+
+const improvementSectionSchema = z.enum([
+  'resumen',
+  'marco-logico',
+  'actividades',
+  'cronograma',
+  'presupuesto',
+  'involucrados',
+]);
+
+const impactEffortSchema = z.enum(['Alto', 'Medio', 'Bajo']);
+
+export const reconcileResponseSchema = z.object({
+  funders: z
+    .array(
+      z.object({
+        funderId: text(),
+        alignment: z
+          .array(
+            z.object({
+              criterionId: text(),
+              criterionLabel: text(),
+              requirement: text(),
+              projectEvidence: text(),
+              status: z.enum(['cumple', 'parcial', 'no cumple', 'sin evidencia']),
+              gap: text(),
+              improvement: z.object({
+                action: text(),
+                section: improvementSectionSchema,
+                suggestedText: text(),
+                impact: impactEffortSchema,
+                effort: impactEffortSchema,
+              }),
+            }),
+          )
+          .min(1)
+          .max(6),
+        tailoredSummary: text(),
+        cofinancingNotes: z.array(text()).max(4),
+      }),
+    )
+    .min(1)
+    .max(6),
+  quickWins: z
+    .array(
+      z.object({
+        action: text(),
+        section: improvementSectionSchema,
+        impact: impactEffortSchema,
+        effort: impactEffortSchema,
+        funderIds: z.array(text()).min(1).max(6),
+      }),
+    )
+    .min(1)
+    .max(8),
+  missingEvidence: textList(1, 10),
+});
+
+const dofaItemSchema = z.object({
+  statement: text(),
+  evidence: text(),
+  priority: impactEffortSchema,
+  action: text(),
+  source: text(),
+});
+
+export const dofaResponseSchema = z.object({
+  strengths: z.array(dofaItemSchema).min(2).max(6),
+  weaknesses: z.array(dofaItemSchema).min(2).max(6),
+  opportunities: z.array(dofaItemSchema).min(2).max(6),
+  threats: z.array(dofaItemSchema).min(2).max(6),
+  strategies: z
+    .array(
+      z.object({
+        type: z.enum(['FO', 'FA', 'DO', 'DA']),
+        statement: text(),
+        actions: textList(1, 4),
+      }),
+    )
+    .min(4)
+    .max(8),
+  plan: z
+    .array(
+      z.object({
+        horizon: z.enum(['30 días', '60 días', '90 días']),
+        action: text(),
+        owner: text(),
+        result: text(),
+      }),
+    )
+    .min(3)
+    .max(9),
+  openQuestions: textList(1, 6),
+});
+
 export type AlternativesResponse = z.infer<typeof alternativesResponseSchema>;
 export type StakeholdersResponse = z.infer<typeof stakeholdersResponseSchema>;
 export type TreesResponse = z.infer<typeof treesResponseSchema>;
@@ -184,3 +374,11 @@ export type ActivitiesResponse = z.infer<typeof activitiesResponseSchema>;
 export type BudgetResponse = z.infer<typeof budgetResponseSchema>;
 export type SummaryResponse = z.infer<typeof summaryResponseSchema>;
 export type BudgetItemOutput = z.infer<typeof budgetItemOutputSchema>;
+export type FitOutput = z.infer<typeof fitOutputSchema>;
+export type CatalogAssessmentsResponse = z.infer<typeof catalogAssessmentsResponseSchema>;
+export type WebFundersResponse = z.infer<typeof webFundersResponseSchema>;
+export type WebFunderOutput = z.infer<typeof webFunderOutputSchema>;
+export type CriterionOutput = z.infer<typeof criterionOutputSchema>;
+export type ThesesResponse = z.infer<typeof thesesResponseSchema>;
+export type ReconcileResponse = z.infer<typeof reconcileResponseSchema>;
+export type DofaResponse = z.infer<typeof dofaResponseSchema>;

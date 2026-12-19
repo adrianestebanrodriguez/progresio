@@ -15,7 +15,8 @@
 | Autenticación | Supabase Auth (email + contraseña) con `@supabase/ssr` |
 | Persistencia | Supabase Postgres (tabla `projects`, documento JSONB por proyecto) con RLS por usuario |
 | Estado cliente | Zustand + Immer, autoguardado con debounce en Supabase |
-| Exportables | PDF (informe imprimible A4 con `@media print`), Excel (`.xlsx` con ExcelJS), respaldo JSON |
+| Exportables | PDF (informe imprimible A4 con `@media print`), Excel (`.xlsx` con ExcelJS, 12 hojas), dossier Markdown y respaldo JSON |
+| Financiación | Módulo opcional posterior a `ready`: radar de financiadores (catálogo curado + búsqueda web con Google Search grounding), conciliación con mejoras propuestas y DOFA |
 | Despliegue | Vercel (funciones Node.js, `maxDuration = 60`) |
 | Monedas | COP (predeterminada), USD, EUR — seleccionables por proyecto |
 
@@ -35,6 +36,11 @@
    El progreso se ve en vivo; si una etapa falla se detiene y se puede **reintentar desde esa etapa** sin perder lo anterior.
 6. **Taller de edición** — cada sección generada es editable en línea (textos, indicadores, partidas, fechas, responsables) y se puede regenerar con IA (con indicación opcional).
 7. **Entrega** — `/proyecto/[id]/informe`: informe completo imprimible (Guardar como PDF), descarga Excel y respaldo JSON.
+8. **Financiación (opcional, tras `ready`)** — grupo propio en la barra lateral:
+   - **Radar de financiadores** (`/proyecto/[id]/financiadores`): búsqueda por catálogo curado o web con citas; filtros por tipo, cobertura geográfica y solo fuentes verificables; orden por elegibilidad, verificación, encaje y confianza; selección de shortlist; análisis profundo de tesis y criterios.
+   - **Conciliación** (`/proyecto/[id]/conciliacion`): contraste de criterios del shortlist con la evidencia del expediente; brechas y mejoras propuestas con sección enlazada (nunca se aplican solas).
+   - **DOFA** (`/proyecto/[id]/dofa`): matriz con evidencia, estrategias cruzadas FO/FA/DO/DA, plan 30/60/90 días y preguntas abiertas.
+   - **Dossier** (`/proyecto/[id]/financiacion/informe`): documento imprimible A4 y descargas Excel/Markdown/JSON. El módulo no forma parte del pipeline autónomo de construcción.
 
 ### Estados del proyecto
 
@@ -93,9 +99,42 @@ Project
 │     category ∈ 'talento' | 'equipos' | 'materiales' | 'servicios' | 'tecnologia'
 ├─ budgetSettings { contingencyPct }
 └─ summary { problemStatement, justification, generalObjective, expectedResults[], sustainability, risks[] }
+└─ funding (opcional; ver 3.3)
 ```
 
 Los importes, la duración y los indicadores derivados **no se guardan**: se calculan con funciones puras (`src/lib/budget.ts`) para que siempre cuadren.
+
+### 3.3 Módulo `funding`
+
+`Project.funding` se normaliza con `normalizeFunding` (proyectos antiguos o importados sin el campo reciben un estado seguro vacío; las etapas `running` interrumpidas se reparan a `idle`).
+
+```
+funding
+├─ version: 1
+├─ filters { types: FunderType[], geography: 'proyecto' | 'latam' | 'global', onlyVerified }
+├─ stages Record<'funders' | 'theses' | 'reconcile' | 'dofa', StageState>
+├─ research { lastRunAt, mode: 'catalog' | 'web' | null, queries[], sources[], warning? }
+├─ funders: Funder[]
+├─ reconciliation: Reconciliation | null
+└─ dofa: Dofa | null
+
+Funder = { id, name, type (7 tipos), country, region, website, thesis, thesisBasis ('declarada'|'inferida'),
+           focusAreas[], instruments[], ticket { min, max, currency }, deadline,
+           eligibility[], criteria[] { id, label, requirement, evidenceRequired, weight }, documents[],
+           sources[] { title, url, accessedAt }, verified, fit, status ('prioridad'|'evaluar'|'descartado'),
+           discardReason?, selected }
+fit = { score 0–100, eligible, blockers[], confidence, dimensions[11] { id, label, rating 0–3, note }, rationale }
+Reconciliation = { basisHash, lastRunAt, byFunder[FunderReconciliation], quickWins[], missingEvidence[] }
+Dofa = { strengths/weaknesses/opportunities/threats: DofaItem[] { id, statement, evidence, priority, action, source },
+         strategies[] { type FO|FA|DO|DA, statement, actions[] }, plan[] { horizon, action, owner, result },
+         openQuestions[], basisHash, lastRunAt }
+```
+
+- **Encaje determinista** (`src/lib/funding/score.ts`): la IA califica 11 dimensiones (0–3) con nota de evidencia; el código pondera y normaliza (`computeFitScore`, 0–100). Cualquier requisito duro en `blockers` marca `eligible = false` y el financiador se ordena al final. `rankFunders` ordena por elegibilidad → fuente verificada → encaje → confianza → plazo → nombre y asigna estados (`prioridad` solo para elegibles verificados con encaje ≥ 60 y cupo; `descartado` por no elegible o encaje < 30). `selectDefaultShortlist` preselecciona hasta 3 elegibles; `shortlistFunders` respeta la selección manual (máx. 5).
+- **Anti-alucinación**: toda ficha web exige al menos una URL `http(s)` real citada por índice de fuente (`normalizeWebFunders` descarta fichas sin índice válido); las fichas de catálogo se generan desde fichas semilla curadas. Los montos se conservan en su moneda original sin conversión y los plazos dudosos se normalizan a `null`.
+- **Búsqueda web**: `buildFunderProfile` construye un perfil saneado (sector, ubicación, país, temas de una taxonomía cerrada, moneda, presupuesto, duración y tipo de organización); `buildSearchQueries` deriva las consultas solo de ese perfil. Nunca se envía el brief ni textos internos. Fases: `generateGrounded` (Google Search grounding con `groundingMetadata` y citas) → extracción estructurada (`generateStructured`) con índices de fuente → evaluación del catálogo curado (híbrido, se omite si el tiempo transcurrido ≥ 120 s) → `mergeFunders` deduplica por nombre/dominio normalizado.
+- **Frescura**: `projectBasisHash` (hash FNV-1a doble de `projectBasis`: brief, meta, alternativa elegida, alternativas, resumen, involucrados, árboles, marco lógico, actividades, presupuesto) se guarda en `reconciliation.basisHash` y `dofa.basisHash` al aplicar la etapa. `isReconciliationStale` e `isDofaStale` detectan cambios posteriores; `isDofaOlderThanReconciliation` marca la DOFA si la conciliación se rehízo después. Un nuevo radar o análisis de tesis limpia conciliación y DOFA y sus estados.
+- **Mejoras solo-propuesta**: la conciliación devuelve acción, sección sugerida (una de `resumen`, `marco-logico`, `actividades`, `cronograma`, `presupuesto`, `involucrados`), texto sugerido, impacto y esfuerzo; la UI enlaza a la sección pero nunca modifica el expediente.
 
 ---
 
@@ -150,7 +189,7 @@ Navegador (React client components)
 
 ### 5.1 Endpoint de IA
 
-`POST /api/ai/[stage]` con `stage ∈ alternatives | stakeholders | trees | logframe | activities | budget | summary`.
+`POST /api/ai/[stage]` con `stage ∈ alternatives | stakeholders | trees | logframe | activities | budget | summary | funders | theses | reconcile | dofa`.
 
 - Body: contexto según etapa + `instruction?`.
 - Respuesta: `{ data: … }` con el resultado ya normalizado o `{ error }` con código HTTP 4xx/5xx.
@@ -174,6 +213,18 @@ Navegador (React client components)
 | `activities` | brief + meta + alternativa + componentes | 3–4 actividades por componente con responsable, indicadores de resultado, supuestos, mes de inicio y duración | `componentId`, códigos `1.1…`, ids `act-n` |
 | `budget` | ubicación, moneda, componentes y actividades | partidas por actividad en las 5 categorías | ids `bi-…`, clamp de meses a la duración de la actividad, números saneados |
 | `summary` | brief + meta + alternativa + componentes + totales | resumen ejecutivo | ids `ind-…` |
+| `funders` | perfil saneado + contexto + filtros + `mode` (`catalog`\|`web`) + instrucción | `{ funders[], research }` | ids `fun-…` o ids del catálogo; fit calculado en código; solo fuentes reales |
+| `theses` | contexto + shortlist | tesis, criterios, documentos y fit por financiador | conserva ids y criterios existentes |
+| `reconcile` | contexto + shortlist con criterios | alineación por criterio, mejoras propuestas, quick wins y evidencia faltante | valida IDs de financiador/criterio y secciones; aplica `basisHash`/`lastRunAt` |
+| `dofa` | contexto + shortlist + conciliación | fortalezas, debilidades, oportunidades, amenazas, estrategias, plan y preguntas | ids `f-n`/`d-n`/`o-n`/`a-n`; prioridades `Alta`/`Media`/`Baja`; aplica `basisHash`/`lastRunAt` |
+
+#### 5.2.1 Financiación: seguridad, cuota y errores
+
+- La ruta aplica el mismo control de sesión que el resto de etapas; `maxDuration = 300`.
+- `FUNDING_WEB_SEARCH=off|false|0|no` hace que el modo `web` responda `403` con un mensaje que invita a usar el catálogo curado. `FUNDING_MAX_FUNDERS` (1–12, por defecto 8) limita las fichas devueltas. `FUNDING_SEARCH_MODEL` permite usar otro modelo en la fase grounded.
+- En modo web, si no hay fuentes citables o ninguna ficha cita una fuente real, se responde `502` en español. Si la evaluación híbrida del catálogo falla o excede 120 s, se devuelve solo lo web con un aviso en `research.warning`.
+- La respuesta de `funders` incluye `research` (`lastRunAt`, `mode`, `queries`, `sources`, `warning?`); `queries` usa las realmente ejecutadas por grounding o, en su defecto, las derivadas del perfil.
+- Los prompts de financiación imponen: citar solo fuentes reales, no inventar plazos ni montos, marcar la base de la tesis (declarada o inferida), mantener montos en su moneda original y tratar el radar como exploratorio no exhaustivo.
 
 ### 5.3 Estructura de carpetas
 
@@ -195,21 +246,27 @@ src/
 │  │  ├─ (taller)/actividades/page.tsx
 │  │  ├─ (taller)/cronograma/page.tsx
 │  │  ├─ (taller)/presupuesto/page.tsx
-│  │  └─ informe/page.tsx                   Informe imprimible
+│  │  ├─ (taller)/financiadores/page.tsx     Radar de financiadores
+│  │  ├─ (taller)/conciliacion/page.tsx      Conciliación del expediente
+│  │  ├─ (taller)/dofa/page.tsx              Matriz DOFA y plan
+│  │  └─ financiacion/informe/page.tsx       Dossier imprimible de financiación
+│  │  └─ informe/page.tsx                    Informe imprimible
 │  └─ api/
 │     ├─ ai/[stage]/route.ts
 │     └─ proyectos/[id]/excel/route.ts
 ├─ components/
 │  ├─ ui/            (Button, Field, Modal, EmptyState, Spinner, Pill, StringListEditor)
-│  ├─ workspace/     (WorkspaceShell, ProjectProvider, BuildRunner, BuildProgress, Logo, PageHeader)
-│  ├─ pages/         (vistas de cada sección)
+│  ├─ workspace/     (WorkspaceShell, ProjectProvider, BuildRunner, FundingRunner, BuildProgress, Logo, PageHeader)
+│  ├─ funding/       (FunderCard, FundingStageStatus, Notices)
+│  ├─ pages/         (vistas de cada sección + FundingReportView)
 │  └─ charts/        (MonthlyBars, Gantt, BarList)
 └─ lib/
-   ├─ types.ts, constants.ts, format.ts, budget.ts, demo.ts, id.ts
+   ├─ types.ts, constants.ts, format.ts, budget.ts, demo.ts, id.ts, status.ts, project.ts
+   ├─ funding/       (catalog, profile, discovery, score, hash, dofa, sections, sources, evidence, display)
    ├─ store/projectStore.ts
    ├─ ai/ (gemini.ts, schemas.ts, prompts.ts, apply.ts, payloads.ts)
    ├─ supabase/ (client.ts, server.ts)
-   ├─ export/excel.ts
+   ├─ export/{excel,fundingMarkdown,json}.ts
    └─ auth/useRequireAuth.ts
 supabase/migrations/0001_init.sql
 ```
@@ -243,7 +300,7 @@ Dirección asignada por la skill de diseño (hoja *Framed sheet*, seed 109967114
 ### 6.2 Shell
 
 - Escritorio: sidebar de 240 px y top bar de 48 px sobre el marco tintado (sin línea entre ellos); la página es una hoja blanca con borde 1 px y radio 16 px, insertada 8 px del borde derecho e inferior. La hoja es el área con scroll.
-- Sidebar: marca Progresio (símbolo propio: cadena ascendente de tres nodos), selector "← Mis proyectos", título del proyecto, tres grupos de navegación (Diseño, Formulación, Entrega) con rutas reales y un punto de estado por sección (relleno si ya tiene datos), y pie con usuario + salir.
+- Sidebar: marca Progresio (símbolo propio: cadena ascendente de tres nodos), selector "← Mis proyectos", título del proyecto, cuatro grupos de navegación (Diseño, Formulación, Entrega y Financiación) con rutas reales y un punto de estado por sección (relleno si ya tiene datos), y pie con usuario + salir. El grupo Financiación aparece tras Entrega con Radar, Conciliación, DOFA y Dossier.
 - Top bar: título del proyecto, estado de guardado y acciones reales (Excel, Informe).
 - Móvil: el marco desaparece; top bar de 48 px con menú que abre un panel deslizable con la navegación; la hoja ocupa toda la pantalla. Tablas → fichas apiladas; Gantt con scroll horizontal; árboles apilados; el editor de presupuesto usa tarjetas por partida.
 
@@ -263,6 +320,12 @@ Dirección asignada por la skill de diseño (hoja *Framed sheet*, seed 109967114
 | Presupuesto | ¿Cuánto cuesta y en qué se va? | Total, categorías, partidas y desembolso mensual |
 | Resumen | ¿Cómo va el expediente completo? | Cifras clave + chequeo de coherencia |
 | Informe | Documento final | Hoja A4 imprimible |
+| Financiadores | ¿A qué fondos encaja el proyecto y con qué evidencia? | Radar ordenado + fichas con encaje y fuentes + confirmación de búsqueda web |
+| Conciliación | ¿Qué exige cada fondo frente a lo que ya tenemos? | Brechas por criterio + mejoras propuestas con sección enlazada |
+| DOFA | ¿Qué fortalezas, riesgos y estrategias de financiación tenemos? | Matriz 2×2 con evidencia + estrategias cruzadas + plan 30/60/90 |
+| Dossier de financiación | ¿Cómo presento el radar, la conciliación y la DOFA? | Hoja A4 imprimible + descargas Excel/Markdown/JSON |
+
+La matriz DOFA usa una rejilla 2×2 que colapsa a una columna en móvil (`max-width: 760px`) y se mantiene en dos columnas al imprimir; el dossier reutiliza las reglas `report-*` y `@page A4` del informe, con cortes de bloque para fichas y celdas DOFA.
 
 ### 6.4 Movimiento
 
@@ -277,25 +340,27 @@ Solo retroalimentación (hover, foco, presión, aparición de estados y progreso
 - Cada endpoint de IA y de exportación valida la sesión con Supabase (`getUser()`), por lo que una URL pública no permite consumir cuota ajena.
 - RLS por `user_id` en `projects`. La descarga Excel lee el proyecto con el cliente del usuario (no usa `service_role`).
 - Supabase con "Confirm email" desactivado para email+contraseña mientras no haya SMTP propio (ver README).
+- Financiación: la búsqueda web solo se ejecuta tras confirmación explícita del analista; se envía un perfil saneado y nunca el brief. `FUNDING_WEB_SEARCH=off` desactiva el modo web en el servidor. La conciliación es solo-propuesta y no muta el expediente. No hay roles nuevos ni claves de terceros: solo Gemini (incluido Search grounding) y Supabase.
 
 ---
 
 ## 8. Despliegue en Vercel
 
 1. Repositorio en GitHub → importar en Vercel (framework Next.js, sin configuración extra).
-2. Variables de entorno (Production y Preview): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `GEMINI_API_KEY`, opcionales `GEMINI_MODEL` y `GEMINI_FALLBACK_MODELS`.
+2. Variables de entorno (Production y Preview): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `GEMINI_API_KEY`; opcionales `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`, `FUNDING_WEB_SEARCH`, `FUNDING_MAX_FUNDERS` y `FUNDING_SEARCH_MODEL`.
 3. En Supabase → Authentication → URL Configuration: añadir la URL de Vercel.
 4. Ejecutar `supabase/migrations/0001_init.sql` en el SQL Editor.
-5. Las funciones usan Node.js runtime y `maxDuration = 60`.
+5. Las funciones usan Node.js runtime: `/api/ai/[stage]` con `maxDuration = 300` y `/api/proyectos/[id]/excel` con `maxDuration = 60`. Mantén Fluid Compute activado para aprovechar los 300 s.
 
 ---
 
 ## 9. Pruebas y verificación
 
-- `npm run test` (Vitest): presupuesto (totales, categorías, desembolsos), cronograma, chequeo de coherencia, normalización de resultados de IA.
+- `npm run test` (Vitest): presupuesto (totales, categorías, desembolsos), cronograma, chequeo de coherencia, normalización de resultados de IA y financiación (encaje, perfil/consultas, normalizadores de catálogo y web, tesis, conciliación, DOFA, frescura, respaldo JSON, dossier Markdown y Excel con 12 hojas).
+- `npm run typecheck`: verificación de tipos sin errores.
 - `npm run build`: compilación de producción sin errores de tipos.
 - Prueba de humo de la API de IA con el modelo configurado.
-- Inspección visual con la skill de diseño (`inspect.mjs` / `lint.mjs`) a 1440, 768 y 390 px sobre la app en ejecución.
+- Inspección visual a 1440, 768 y 390 px sobre la app en ejecución (rejilla DOFA a una columna en móvil; fichas y tablas report adaptadas).
 
 ---
 
@@ -305,4 +370,5 @@ Solo retroalimentación (hover, foco, presión, aparición de estados y progreso
 - El PDF se obtiene con la impresión del navegador ("Guardar como PDF"), sin dependencia de Chromium en servidor.
 - Los costos que propone la IA son referenciales y editables; no consulta precios de mercado en vivo.
 - El desembolso mensual es una distribución lineal por actividad (no reprograma partidas individualmente).
-- Futuras iteraciones: evaluación económica (VAN/TIR), línea de tiempo con hitos, colaboración, historial de versiones, SMTP propio y OAuth.
+- **Financiación**: el radar es exploratorio y no exhaustivo; el modo catálogo se limita a 34 fichas curadas y el modo web depende de la cuota, latencia y resultados de Google Search grounding. Los montos no se convierten de divisa y los plazos pueden quedar sin dato. La conciliación y la DOFA son insumos para el analista (revisor humano externo), no decisiones automáticas; la frescura se avisa con un hash del expediente y no se propaga a los entregables existentes.
+- Futuras iteraciones: evaluación económica (VAN/TIR), línea de tiempo con hitos, colaboración, historial de versiones, SMTP propio, OAuth, más fichas de catálogo y verificación en vivo de convocatorias.

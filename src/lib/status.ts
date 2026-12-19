@@ -1,4 +1,6 @@
 import { computeBudget } from './budget';
+import { isReconciliationStale } from './funding/hash';
+import { isDofaOlderThanReconciliation, isDofaStale } from './funding/dofa';
 import type { BuildStage, Project } from './types';
 
 export type SectionKey =
@@ -11,7 +13,11 @@ export type SectionKey =
   | 'cronograma'
   | 'presupuesto'
   | 'resumen'
-  | 'informe';
+  | 'informe'
+  | 'financiadores'
+  | 'conciliacion'
+  | 'dofa'
+  | 'informe-financiacion';
 
 export type SectionDot = 'todo' | 'partial' | 'done' | 'running' | 'error';
 
@@ -51,6 +57,15 @@ export const NAV_GROUPS: NavGroup[] = [
       { key: 'informe', label: 'Informe', path: 'informe' },
     ],
   },
+  {
+    label: 'Financiación',
+    items: [
+      { key: 'financiadores', label: 'Financiadores', path: 'financiadores' },
+      { key: 'conciliacion', label: 'Conciliación', path: 'conciliacion' },
+      { key: 'dofa', label: 'DOFA', path: 'dofa' },
+      { key: 'informe-financiacion', label: 'Informe de financiación', path: 'financiacion/informe' },
+    ],
+  },
 ];
 
 const STAGE_BY_SECTION: Partial<Record<SectionKey, BuildStage>> = {
@@ -72,6 +87,31 @@ function hasTree(tree: { central: string; children?: unknown } | null, items: un
 export function sectionStatus(project: Project, key: SectionKey): SectionDot {
   if (key === 'informe') {
     return project.stage === 'ready' ? 'done' : 'todo';
+  }
+
+  if (key === 'financiadores' || key === 'conciliacion' || key === 'dofa' || key === 'informe-financiacion') {
+    const funding = project.funding;
+    if (key === 'financiadores') {
+      const st = funding.stages.funders;
+      if (st.status === 'error') return 'error';
+      if (st.status === 'running') return 'running';
+      return funding.funders.length > 0 ? 'done' : 'todo';
+    }
+    if (key === 'conciliacion') {
+      const st = funding.stages.reconcile;
+      if (st.status === 'error') return 'error';
+      if (st.status === 'running') return 'running';
+      if (!funding.reconciliation) return 'todo';
+      return isReconciliationStale(project) ? 'partial' : 'done';
+    }
+    if (key === 'dofa') {
+      const st = funding.stages.dofa;
+      if (st.status === 'error') return 'error';
+      if (st.status === 'running') return 'running';
+      if (!funding.dofa) return 'todo';
+      return isDofaStale(project) || isDofaOlderThanReconciliation(project) ? 'partial' : 'done';
+    }
+    return funding.funders.length > 0 && funding.stages.funders.status === 'done' ? 'done' : 'todo';
   }
 
   const stageId = STAGE_BY_SECTION[key];
@@ -153,12 +193,17 @@ export const SECTION_LABEL: Record<SectionKey, string> = {
   presupuesto: 'Presupuesto',
   resumen: 'Resumen del expediente',
   informe: 'Informe',
+  financiadores: 'Financiadores',
+  conciliacion: 'Conciliación',
+  dofa: 'DOFA',
+  'informe-financiacion': 'Informe de financiación',
 };
 
 export function sectionKeyFromSegment(segment: string): SectionKey {
+  const clean = segment.replace(/\/+$/, '');
   for (const group of NAV_GROUPS) {
     for (const item of group.items) {
-      if (item.path === segment) return item.key;
+      if (item.path === clean) return item.key;
     }
   }
   return 'resumen';

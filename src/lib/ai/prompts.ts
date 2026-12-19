@@ -1,12 +1,22 @@
 import { CURRENCY_NAME } from '../constants';
 import { formatMoney } from '../format';
+import type { CatalogFunder } from '../funding/catalog';
+import type { FundingProjectContext } from '../funding/evidence';
+import { buildSearchQueries, type FunderProfile } from '../funding/profile';
+import { FIT_DIMENSIONS } from '../funding/score';
+import { IMPROVEMENT_SECTIONS } from '../funding/sections';
+import type { Funder, FunderSource, FundingFilters, Reconciliation } from '../types';
 import type {
   ActivitiesPayload,
   AlternativesPayload,
   BudgetPayload,
+  DofaPayload,
+  FundersPayload,
   LogframePayload,
+  ReconcilePayload,
   StakeholdersPayload,
   SummaryPayload,
+  ThesesPayload,
   TreesPayload,
 } from './payloads';
 
@@ -334,4 +344,331 @@ Redacta el resumen ejecutivo del proyecto para presentarlo a financiadores y aut
 - risks: entre 3 y 5 riesgos relevantes, cada uno con su medida de mitigación en la misma frase (formato "Riesgo: ...; mitigación: ...").${instructionBlock(p.instruction)}`;
 
   return { system: BASE_SYSTEM, user, temperature: 0.8, maxOutputTokens: 8192 };
+}
+
+/* ------------------------------ Financiación ------------------------------ */
+
+const FUNDING_SYSTEM = `Eres un especialista senior en financiación de proyectos sociales, cooperación internacional, política pública e inversión de impacto, con experiencia en Colombia y América Latina.
+
+Principios de trabajo:
+- Escribes siempre en español claro, técnico y sin relleno.
+- Eres rigurosamente fiel a la evidencia: cada afirmación sobre un financiador debe provenir de las fuentes o de la ficha entregada, y cada afirmación sobre el proyecto debe provenir del expediente entregado.
+- Nunca inventas convocatorias, montos, fechas, plazos, requisitos ni criterios que no consten. Si un dato no consta, lo dejas vacío o escribes "Sin dato en la fuente".
+- No haces conversiones de moneda: conservas la moneda original del financiador.
+- Cumples estrictamente el esquema JSON solicitado: mismas claves, tipos correctos, sin texto adicional, sin bloques de código, sin comentarios.
+- Las mejoras al expediente son PROPUESTAS para revisión humana; nunca das por aplicado un cambio.
+- Si el usuario pide ajustes ("instrucción adicional"), los aplicas con prioridad sobre tus preferencias sin romper el esquema ni la veracidad.`;
+
+const FIT_RUBRIC = `DIMENSIONES DE ENCAJE (califica cada una con entero 0–3 y nota con evidencia concreta):
+${FIT_DIMENSIONS.map((d) => `- ${d.id} (peso ${Math.round(d.weight * 100)} %): ${d.description}`).join('\n')}
+
+Escala: 0 = sin evidencia o incompatible; 1 = bajo; 2 = medio; 3 = alto.
+- blockers: SOLO requisitos duros de elegibilidad incumplidos (por ejemplo, país no elegible, figura legal incompatible, etapa del proyecto fuera de alcance). Si no hay impedimentos duros, deja [].
+- confidence: Alta, Media o Baja según la calidad y cantidad de fuentes.
+- rationale: 2 o 3 frases sobre el encaje global.
+- Debes incluir las 11 dimensiones, cada una exactamente una vez, con el id exacto.`;
+
+function fundingContextBlock(c: FundingProjectContext): string {
+  const s = c.summary;
+  const comps = c.components
+    .map(
+      (comp) =>
+        `- ${comp.code} ${comp.name}: ${comp.statement}\n  Indicadores: ${comp.indicators.join(' | ') || 'sin indicadores'}\n  Medios de verificación: ${comp.meansOfVerification.join(' | ') || 'sin medios'}\n  Supuestos: ${comp.assumptions.join(' | ') || 'sin supuestos'}`,
+    )
+    .join('\n');
+  const acts = c.activities
+    .map(
+      (a) =>
+        `- ${a.code} (${a.componentCode}) ${a.name} · responsable: ${a.responsible} · inicia mes ${a.startMonth}, dura ${a.durationMonths} meses · indicadores: ${a.resultIndicators.join(' | ') || 'sin indicadores'}`,
+    )
+    .join('\n');
+  const cats = c.budgetByCategory.map((b) => `${b.label}: ${formatMoney(b.subtotal, c.currency)}`).join(' | ');
+  const lines = [
+    `Título del expediente: ${c.title}`,
+    `Sector: ${c.sector}`,
+    `Ubicación: ${c.location || 'sin dato'} (país: ${c.country})`,
+    `Población objetivo: ${c.population || 'sin dato'}`,
+    `Organización ejecutora: ${c.organization || 'por definir'} (${c.organizationType})`,
+    `Áreas temáticas detectadas: ${c.focusAreas.join(', ')}`,
+    `Moneda: ${CURRENCY_NAME[c.currency]} · Presupuesto total: ${formatMoney(c.budgetTotal, c.currency)} (subtotal ${formatMoney(c.budgetSubtotal, c.currency)}) · Duración: ${c.durationMonths} meses · Inicio: ${c.startDate}`,
+    `Distribución presupuestal: ${cats || 'sin partidas'}`,
+    `Alternativa: ${c.alternativeTitle || 'sin elegir'} · Enfoque: ${c.alternativeApproach || 'sin dato'}`,
+    `Idea central: ${c.alternativeSummary || 'sin dato'}`,
+    `Cambio esperado: ${c.expectedChange || 'sin dato'}`,
+  ];
+  if (s) {
+    lines.push(
+      `RESUMEN EJECUTIVO\nProblema: ${s.problemStatement}\nJustificación: ${s.justification}\nObjetivo general: ${s.generalObjective}\nResultados esperados: ${s.expectedResults.join(' | ')}\nSostenibilidad: ${s.sustainability}\nRiesgos: ${s.risks.join(' | ')}`,
+    );
+  }
+  if (c.logframe) {
+    lines.push(`Marco lógico — Fin: ${c.logframe.fin || 'sin dato'} · Propósito: ${c.logframe.proposito || 'sin dato'}`);
+  }
+  if (comps) lines.push(`COMPONENTES DEL MARCO LÓGICO\n${comps}`);
+  if (acts) lines.push(`ACTIVIDADES\n${acts}`);
+  if (c.stakeholders.length > 0) {
+    lines.push(
+      `INVOLUCRADOS\n${c.stakeholders.map((x) => `- ${x.name} (${x.type}; poder ${x.power}; ${x.position}): ${x.role}`).join('\n')}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+function funderBrief(f: Funder, withCriteria: boolean): string {
+  const ticket =
+    f.ticket.min !== null || f.ticket.max !== null
+      ? `${f.ticket.min ?? '?'} – ${f.ticket.max ?? '?'} ${f.ticket.currency || ''}`.trim()
+      : 'sin monto en la ficha';
+  const lines = [
+    `ID: ${f.id}`,
+    `Nombre: ${f.name} · Tipo: ${f.type} · País: ${f.country} · Cobertura: ${f.region}`,
+    `Web: ${f.website || 'sin web'} · Verificado: ${f.verified ? 'sí' : 'no'} · Fuentes: ${f.sources.map((s) => s.url).join(' | ') || 'ninguna'}`,
+    `Tesis: ${f.thesis} (base: ${f.thesisBasis})`,
+    `Áreas: ${f.focusAreas.join(', ')} · Instrumentos: ${f.instruments.join(', ')} · Ticket: ${ticket}`,
+    `Plazo: ${f.deadline ?? 'sin dato en la fuente'}`,
+    `Elegibilidad: ${f.eligibility.join(' | ')}`,
+    `Documentos: ${f.documents.join(' | ')}`,
+  ];
+  if (withCriteria) {
+    lines.push(
+      `Criterios: ${f.criteria
+        .map(
+          (c) =>
+            `${c.id} [${c.label}, peso ${c.weight}] exige: ${c.requirement} · evidencia requerida: ${c.evidenceRequired}`,
+        )
+        .join(' || ')}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+function catalogCandidateBrief(c: CatalogFunder): string {
+  const ticket =
+    c.ticket.min !== null || c.ticket.max !== null
+      ? `${c.ticket.min ?? '?'} – ${c.ticket.max ?? '?'} ${c.ticket.currency || ''}`.trim()
+      : 'sin monto';
+  return [
+    `- catalogId: ${c.id}`,
+    `  Nombre: ${c.name} · Tipo: ${c.type} · País: ${c.country} · Cobertura: ${c.region}`,
+    `  Web: ${c.website} · Fuentes: ${c.sources.map((s) => s.url).join(' | ')}`,
+    `  Tesis: ${c.thesis} (base: ${c.thesisBasis})`,
+    `  Áreas: ${c.focusAreas.join(', ')} · Instrumentos: ${c.instruments.join(', ')} · Ticket: ${ticket}`,
+    `  Plazo: ${c.deadline ?? 'sin dato en la fuente'}`,
+    `  Elegibilidad: ${c.eligibility.join(' | ')}`,
+    `  Criterios: ${c.criteria.map((cr) => `${cr.label} (${cr.requirement})`).join(' | ')}`,
+    `  Documentos: ${c.documents.join(' | ')}`,
+  ].join('\n');
+}
+
+function fundingFiltersBlock(filters: FundingFilters): string {
+  const types = filters.types.length > 0 ? filters.types.join(', ') : 'todos los tipos';
+  const geo =
+    filters.geography === 'proyecto'
+      ? 'país/región del proyecto y fondos globales'
+      : filters.geography === 'latam'
+        ? 'Latinoamérica y fondos globales'
+        : 'cobertura global';
+  return `Tipos priorizados: ${types} · Cobertura geográfica: ${geo}${filters.onlyVerified ? ' · Solo fuentes verificables' : ''}`;
+}
+
+function fitRulesBlock(): string {
+  return `${FIT_RUBRIC}
+
+REGLAS DE VERACIDAD
+- No inventes convocatorias, plazos, montos ni criterios. Si un dato no aparece en las fuentes o fichas, no lo afirmes.
+- Cada nota de dimensión debe citar evidencia concreta del expediente o de la ficha/fuente.
+- thesisBasis: "declarada" solo si las fuentes o la ficha enuncian explícitamente la tesis/prioridades; en caso contrario "inferida".
+- No conviertas monedas.`;
+}
+
+export function buildCatalogAssessmentPrompt(
+  p: FundersPayload,
+  candidates: CatalogFunder[],
+): PromptSpec {
+  const list = candidates.map(catalogCandidateBrief).join('\n');
+  const user = `EXPEDIENTE DEL PROYECTO (evidencia disponible)
+${fundingContextBlock(p.context)}
+
+FILTROS DEL ANALISTA
+${fundingFiltersBlock(p.filters)}
+
+CANDIDATOS DEL CATÁLOGO CURADO (${candidates.length})
+${list}
+
+TAREA
+Evalúa el encaje de CADA candidato listado con el expediente. Devuelve una entrada en assessments por cada catalogId exacto, sin omitir ni inventar ninguno.
+- Usa solo la información de la ficha y del expediente.
+- Aplica la rúbrica de 11 dimensiones a cada candidato.
+${fitRulesBlock()}${instructionBlock(p.instruction)}`;
+  return { system: FUNDING_SYSTEM, user, temperature: 0.5, maxOutputTokens: 16384 };
+}
+
+export function buildFundingSearchPrompt(
+  profile: FunderProfile,
+  filters: FundingFilters,
+): PromptSpec {
+  const queries = buildSearchQueries(profile, filters);
+  const queryList = queries.map((q, i) => `${i + 1}. ${q}`).join('\n');
+  const user = `PERFIL SANEADO DE BÚSQUEDA (sin datos sensibles del brief)
+Sector: ${profile.sector}
+Ubicación: ${profile.location || 'sin dato'} (país: ${profile.country})
+Áreas temáticas: ${profile.focusAreas.join(', ')}
+Moneda: ${CURRENCY_NAME[profile.currency]} · Presupuesto total: ${formatMoney(profile.budgetTotal, profile.currency)} · Duración: ${profile.durationMonths} meses
+Tipo de organización: ${profile.organizationType}
+
+FILTROS
+${fundingFiltersBlock(filters)}
+
+CONSULTAS SUGERIDAS (puedes usarlas y ampliarlas con Google Search)
+${queryList}
+
+TAREA
+Busca en la web convocatorias y fondos vigentes o recientes (prioriza 2025–2026 y páginas oficiales) que financien proyectos con este perfil. Cubre todos los tipos de financiador priorizados: cooperación, multilateral, público, filantropía, banca de desarrollo, VC de impacto y aceleradoras.
+
+Entrega una síntesis en español (máximo 900 palabras) con 6 a 10 financiadores candidatos distintos. Para cada uno indica:
+- Nombre exacto del fondo, programa o convocatoria.
+- Tipo de financiador y país/cobertura.
+- URL oficial de la convocatoria o del programa.
+- Tesis o prioridades de financiación (solo si aparecen en la fuente).
+- Instrumento y monto si la fuente lo indica (sin convertir moneda).
+- Plazo si la fuente lo indica; si no aparece, escribe "sin dato en la fuente".
+- Requisitos de elegibilidad relevantes que consten en la fuente.
+
+No inventes nada: si un dato no está en las fuentes encontradas, no lo escribas. Prioriza fuentes oficiales y verificables.${instructionBlock(undefined)}`;
+  return { system: FUNDING_SYSTEM, user, temperature: 0.5, maxOutputTokens: 4096 };
+}
+
+export function buildWebExtractionPrompt(
+  p: FundersPayload,
+  sources: FunderSource[],
+  searchText: string,
+): PromptSpec {
+  const sourceList = sources.map((s, i) => `[${i + 1}] ${s.title} — ${s.url}`).join('\n');
+  const user = `EXPEDIENTE DEL PROYECTO (evidencia disponible)
+${fundingContextBlock(p.context)}
+
+FILTROS DEL ANALISTA
+${fundingFiltersBlock(p.filters)}
+
+FUENTES WEB RECUPERADAS (numeradas; solo puedes usar estas)
+${sourceList || 'Sin fuentes recuperadas.'}
+
+SÍNTESIS DE LA BÚSQUEDA WEB
+${searchText || 'Sin síntesis.'}
+
+TAREA
+Extrae fichas de financiadores REALES que aparezcan sustentados en las fuentes numeradas. Devuelve hasta 8 fichas (menos si no hay sustento suficiente) en el arreglo funders.
+- sourceIndexes: entre 1 y 4 números de las fuentes que sustentan la ficha. Obligatorio; si un financiador no está en ninguna fuente numerada, no lo incluyas.
+- website: URL de la convocatoria o del financiador que coincida con una de las fuentes citadas.
+- type: exactamente uno de: Cooperación, Multilateral, Público, Filantropía, Banca de desarrollo, VC impacto, Aceleradora.
+- thesis: tesis de inversión o prioridades de evaluación según la fuente (2 o 3 frases). thesisBasis: "declarada" si la fuente la enuncia, "inferida" si la deduces de la fuente.
+- focusAreas (1–5), instruments (1–4), eligibility (1–5), documents (1–6).
+- ticket: min/max como texto numérico sin separadores ni símbolo (cadena vacía si no consta); currency código ISO de la moneda original; si no consta monto, deja los tres vacíos.
+- deadline: SOLO si la fuente indica fecha o periodo; si no consta, cadena vacía.
+- criteria: entre 2 y 6 criterios de evaluación del financiador, cada uno con label, requirement, evidenceRequired y weight (0.05–0.3).
+- fit: rúbrica de 11 dimensiones.
+${fitRulesBlock()}${instructionBlock(p.instruction)}`;
+  return { system: FUNDING_SYSTEM, user, temperature: 0.4, maxOutputTokens: 16384 };
+}
+
+export function buildThesesPrompt(p: ThesesPayload): PromptSpec {
+  const funders = p.funders.map((f) => funderBrief(f, false)).join('\n\n---\n\n');
+  const user = `EXPEDIENTE DEL PROYECTO (evidencia disponible)
+${fundingContextBlock(p.context)}
+
+FINANCIADORES SELECCIONADOS PARA ANÁLISIS PROFUNDO (${p.funders.length})
+${funders}
+
+TAREA
+Para CADA financiador listado (funderId exacto), profundiza en su tesis, criterios de evaluación, documentos exigidos y encaje con el expediente. Devuelve una entrada por financiador, sin omitir ninguno.
+- thesis: tesis de inversión o lineamientos de evaluación priorizados y aterrizados al proyecto (3 o 4 frases). thesisBasis: "declarada" si la ficha/fuente la enuncia; "inferida" si la deduces.
+- focusAreas (1–5), instruments (1–4).
+- criteria: entre 3 y 6 criterios de evaluación verificables. Cada criterio con id no requerido (se asigna en código), label, requirement (qué exige el financiador) y evidenceRequired (qué debe mostrar el expediente). Usa pesos orientativos 0.05–0.3.
+- documents: entre 1 y 6 documentos exigidos.
+- fit: rúbrica de 11 dimensiones aplicada con la evidencia del expediente.
+${fitRulesBlock()}${instructionBlock(p.instruction)}`;
+  return { system: FUNDING_SYSTEM, user, temperature: 0.5, maxOutputTokens: 16384 };
+}
+
+export function buildReconcilePrompt(p: ReconcilePayload): PromptSpec {
+  const sections = IMPROVEMENT_SECTIONS.map((s) => `${s.id} (${s.label})`).join(', ');
+  const funders = p.funders
+    .map(
+      (f) => `### FINANCIADOR
+${funderBrief(f, true)}
+Estado actual: ${f.status} · Encaje: ${f.fit.score}/100 (${f.fit.eligible ? 'elegible' : 'no elegible'})
+Justificación: ${f.fit.rationale}`,
+    )
+    .join('\n\n');
+  const user = `EXPEDIENTE COMPLETO DEL PROYECTO (evidencia disponible)
+${fundingContextBlock(p.context)}
+
+FINANCIADORES A CONCILIAR (${p.funders.length})
+${funders}
+
+TAREA
+Concilia el expediente con la tesis y los criterios de CADA financiador. Devuelve una entrada por financiador (funderId exacto) y una entrada de alignment por CADA criterio de ese financiador (criterionId y criterionLabel exactos), sin omitir ni inventar criterios.
+Para cada criterio:
+- projectEvidence: cita concreta del expediente que lo evidencia (sección, componente, actividad, indicador o presupuesto). Si no existe, escribe "Sin evidencia en el expediente".
+- status: "cumple" (hay evidencia completa), "parcial" (hay evidencia insuficiente), "no cumple" (el expediente contradice el requisito) o "sin evidencia" (no hay información). Sé estricto: no marques "cumple" sin evidencia.
+- gap: brecha concreta; vacío si cumple plenamente.
+- improvement: propuesta de mejora NO aplicada, con action (acción sugerida), section (una de: ${sections}), suggestedText (texto concreto en español listo para que el analista copie y adapte en la sección enlazada), impact y effort (Alto/Medio/Bajo).
+- tailoredSummary: cómo responde el expediente a la tesis del financiador (2 o 3 frases).
+- cofinancingNotes: hasta 4 notas sobre contrapartida o cofinanciamiento exigido/valorado.
+Además:
+- quickWins: entre 2 y 5 mejoras de alto impacto y bajo o medio esfuerzo, con section y funderIds reales.
+- missingEvidence: entre 2 y 8 evidencias o soportes ausentes en el expediente y necesarios para postular.
+No inventes contenido del expediente ni requisitos que no estén en los criterios.${instructionBlock(p.instruction)}`;
+  return { system: FUNDING_SYSTEM, user, temperature: 0.4, maxOutputTokens: 20480 };
+}
+
+export function buildDofaPrompt(p: DofaPayload): PromptSpec {
+  const funders = p.funders
+    .map(
+      (f) =>
+        `- ${f.name} (${f.type}, ${f.country}; encaje ${f.fit.score}/100, ${f.fit.eligible ? 'elegible' : 'no elegible'}, estado ${f.status}): ${f.thesis}`,
+    )
+    .join('\n');
+  let recBlock = 'Sin conciliación previa.';
+  if (p.reconciliation) {
+    const r: Reconciliation = p.reconciliation;
+    const gaps = r.byFunder
+      .map((bf) => {
+        const f = p.funders.find((x) => x.id === bf.funderId);
+        const counts = bf.alignment.reduce<Record<string, number>>((acc, g) => {
+          acc[g.status] = (acc[g.status] ?? 0) + 1;
+          return acc;
+        }, {});
+        const criticos = bf.alignment
+          .filter((g) => g.status === 'no cumple' || g.status === 'sin evidencia' || g.status === 'parcial')
+          .slice(0, 4)
+          .map((g) => `${g.criterionLabel}: ${g.status} — ${g.gap || g.improvement.action}`);
+        return `- ${f?.name ?? bf.funderId}: ${JSON.stringify(counts)} | ${criticos.join(' ; ') || 'sin brechas'} | ${bf.tailoredSummary}`;
+      })
+      .join('\n');
+    const wins = r.quickWins.map((w) => `- [${w.section}] ${w.action} (impacto ${w.impact}, esfuerzo ${w.effort})`).join('\n');
+    recBlock = `CONCILIACIÓN RECIENTE\n${gaps}\nMEJORAS RÁPIDAS\n${wins || 'sin mejoras rápidas'}\nEVIDENCIA FALTANTE: ${r.missingEvidence.join(' | ')}`;
+  }
+  const user = `EXPEDIENTE DEL PROYECTO (evidencia disponible)
+${fundingContextBlock(p.context)}
+
+RADAR DE FINANCIADORES
+${funders || 'Sin financiadores en el radar.'}
+
+${recBlock}
+
+TAREA
+Elabora un análisis DOFA (Fortalezas, Debilidades, Oportunidades, Amenazas) del expediente como insumo para un analista humano externo, con estrategias cruzadas y un plan inicial. No es una decisión automática.
+
+Reglas:
+- Cada ítem de la DOFA lleva: statement (afirmación concreta), evidence (evidencia verificable tomada del expediente o del radar; cita sección, indicador, actividad o financiador), priority (Alta/Media/Baja), action (acción sugerida) y source (sección del expediente o nombre del financiador).
+- Fortalezas: capacidades y activos reales del expediente (mínimo 3, máximo 5).
+- Debilidades: vacíos internos del expediente (mínimo 3, máximo 5), sin repetir lo que ya está en missingEvidence con las mismas palabras.
+- Oportunidades: fondos, tendencias o ventanas de financiación sustentadas en el radar (mínimo 3, máximo 5).
+- Amenazas: riesgos externos o de elegibilidad/plazos/cofinanciación (mínimo 2, máximo 4).
+- strategies: al menos una por cada tipo FO, FA, DO y DA (entre 4 y 8 en total), con statement y 2–4 acciones.
+- plan: entre 4 y 8 acciones priorizadas distribuidas en "30 días", "60 días" y "90 días" (al menos una por horizonte), con owner (rol responsable), action y result (entregable verificable).
+- openQuestions: 2 a 5 preguntas abiertas para validar con el equipo o los financiadores.
+- No inventes datos del proyecto ni de los financiadores; si no hay evidencia, no lo afirmes.${instructionBlock(p.instruction)}`;
+  return { system: FUNDING_SYSTEM, user, temperature: 0.6, maxOutputTokens: 16384 };
 }

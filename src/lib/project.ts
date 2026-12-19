@@ -1,13 +1,26 @@
-import { BUILD_STAGES, emptyStageStates } from './constants';
+import {
+  BUILD_STAGES,
+  DEFAULT_FUNDING_FILTERS,
+  FUNDING_STAGES,
+  emptyFundingStageStates,
+  emptyStageStates,
+} from './constants';
 import { nextMonthStartIso } from './format';
 import { uid, uuid } from './id';
 import type {
   Activity,
   BuildStage,
   Currency,
+  Dofa,
+  Funder,
+  FunderType,
+  FundingFilters,
+  FundingGeography,
+  FundingState,
   Project,
   ProjectBrief,
   ProjectMeta,
+  Reconciliation,
 } from './types';
 
 export function emptyBuild() {
@@ -15,6 +28,44 @@ export function emptyBuild() {
     status: 'idle' as const,
     currentStage: null,
     stages: emptyStageStates(),
+  };
+}
+
+export function emptyFunding(): FundingState {
+  return {
+    version: 1,
+    filters: { ...DEFAULT_FUNDING_FILTERS, types: [] },
+    stages: emptyFundingStageStates(),
+    research: { lastRunAt: null, mode: null, queries: [], sources: [] },
+    funders: [],
+    reconciliation: null,
+    dofa: null,
+  };
+}
+
+const FUNDER_TYPES: readonly FunderType[] = [
+  'Cooperación',
+  'Multilateral',
+  'Público',
+  'Filantropía',
+  'Banca de desarrollo',
+  'VC impacto',
+  'Aceleradora',
+];
+const FUNDING_GEOGRAPHIES: readonly FundingGeography[] = ['proyecto', 'latam', 'global'];
+
+function normalizeFilters(raw: Partial<FundingFilters> | undefined): FundingFilters {
+  const types = Array.isArray(raw?.types)
+    ? raw.types.filter((t): t is FunderType => (FUNDER_TYPES as readonly string[]).includes(t))
+    : [];
+  const geography =
+    raw?.geography && (FUNDING_GEOGRAPHIES as readonly string[]).includes(raw.geography)
+      ? raw.geography
+      : 'proyecto';
+  return {
+    types: Array.from(new Set(types)),
+    geography,
+    onlyVerified: Boolean(raw?.onlyVerified),
   };
 }
 
@@ -59,6 +110,7 @@ export function newProject(input: NewProjectInput): Project {
     logframe: null,
     activities: [],
     budgetSettings: { contingencyPct: 5 },
+    funding: emptyFunding(),
   };
 }
 
@@ -117,8 +169,46 @@ export function normalizeProject(raw: Partial<Project>, fallbackId: string): Pro
       contingencyPct:
         typeof raw.budgetSettings?.contingencyPct === 'number' ? raw.budgetSettings.contingencyPct : 5,
     },
+    funding: normalizeFunding(raw.funding),
   };
   return project;
+}
+
+/** Restaura el estado de financiación de documentos antiguos, importados o incompletos. */
+export function normalizeFunding(raw: Partial<FundingState> | undefined): FundingState {
+  const base = emptyFunding();
+  if (!raw || typeof raw !== 'object') return base;
+  const rawStages = (raw.stages ?? {}) as Partial<FundingState['stages']>;
+  const stages = { ...emptyFundingStageStates() };
+  for (const def of FUNDING_STAGES) {
+    const st = rawStages[def.id];
+    if (st && (st.status === 'idle' || st.status === 'running' || st.status === 'done' || st.status === 'error')) {
+      // Las etapas interrumpidas por recarga vuelven a idle para poder reintentarse.
+      stages[def.id] = st.status === 'running' ? { status: 'idle' } : { status: st.status, error: st.error };
+    }
+  }
+  const research = raw.research ?? base.research;
+  return {
+    version: 1,
+    filters: normalizeFilters(raw.filters),
+    stages,
+    research: {
+      lastRunAt: typeof research.lastRunAt === 'string' ? research.lastRunAt : null,
+      mode: research.mode === 'catalog' || research.mode === 'web' ? research.mode : null,
+      queries: Array.isArray(research.queries) ? research.queries.filter((q) => typeof q === 'string') : [],
+      sources: Array.isArray(research.sources) ? research.sources : [],
+      warning: typeof research.warning === 'string' ? research.warning : undefined,
+    },
+    funders: Array.isArray(raw.funders) ? (raw.funders as Funder[]) : [],
+    reconciliation:
+      raw.reconciliation && typeof raw.reconciliation === 'object' && Array.isArray(raw.reconciliation.byFunder)
+        ? (raw.reconciliation as Reconciliation)
+        : null,
+    dofa:
+      raw.dofa && typeof raw.dofa === 'object' && Array.isArray(raw.dofa.strategies)
+        ? (raw.dofa as Dofa)
+        : null,
+  };
 }
 
 /** Primera etapa pendiente (no completada) del pipeline, o null si todas están listas. */
@@ -143,6 +233,7 @@ export function resetForBuild(draft: Project): void {
   draft.logframe = null;
   draft.activities = [];
   draft.summary = null;
+  draft.funding = emptyFunding();
 }
 
 export function emptyActivity(componentId: string, code: string): Activity {

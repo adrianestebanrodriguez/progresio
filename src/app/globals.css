@@ -1209,6 +1209,80 @@ table.table {
   border-top: 1px solid var(--border);
 }
 
+/* ------------------------------ Funding ------------------------------- */
+
+.dofa-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 760px) {
+  .dofa-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.dofa-cell {
+  min-width: 0;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top-width: 3px;
+  border-radius: var(--radius-card);
+}
+
+.dofa-cell-f {
+  border-top-color: var(--positive);
+}
+
+.dofa-cell-d {
+  border-top-color: var(--negative);
+}
+
+.dofa-cell-o {
+  border-top-color: var(--accent);
+}
+
+.dofa-cell-a {
+  border-top-color: var(--warning);
+}
+
+.dofa-code {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  font-family: var(--font-plex-mono), "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.dofa-report-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.dofa-report-cell {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+@media (max-width: 640px) {
+  .dofa-report-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ------------------------------ Print -------------------------------- */
 
 @media print {
@@ -1297,6 +1371,18 @@ table.table {
   .report-footer {
     margin-top: 14mm;
     break-inside: avoid;
+  }
+
+  .dofa-grid,
+  .dofa-report-grid {
+    gap: 8px;
+  }
+
+  .dofa-cell,
+  .dofa-report-cell,
+  .report-block {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }
 

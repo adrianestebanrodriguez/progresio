@@ -4,7 +4,7 @@ import { buildProjectWorkbook } from '../export/excel';
 import { demoProject } from '../demo';
 
 describe('buildProjectWorkbook', () => {
-  it('genera un .xlsx válido con las nueve hojas del expediente', async () => {
+  it('genera un .xlsx válido con las doce hojas del expediente y financiación', async () => {
     const buffer = await buildProjectWorkbook(demoProject);
     expect(buffer.length).toBeGreaterThan(10_000);
     // Firma ZIP de un libro de Excel.
@@ -22,6 +22,9 @@ describe('buildProjectWorkbook', () => {
       'Cronograma',
       'Presupuesto',
       'Desembolso mensual',
+      'Financiadores',
+      'Conciliación',
+      'DOFA',
     ]);
 
     const presupuesto = wb.getWorksheet('Presupuesto');
@@ -50,6 +53,6 @@ describe('buildProjectWorkbook', () => {
     expect(buffer.subarray(0, 2).toString('utf8')).toBe('PK');
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buffer as unknown as ArrayBuffer);
-    expect(wb.worksheets).toHaveLength(9);
+    expect(wb.worksheets).toHaveLength(12);
   });
 });

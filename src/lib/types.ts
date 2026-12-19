@@ -160,6 +160,212 @@ export interface BudgetSettings {
   contingencyPct: number;
 }
 
+/* ------------------------------- Financiación ------------------------------ */
+
+export type FunderType =
+  | 'Cooperación'
+  | 'Multilateral'
+  | 'Público'
+  | 'Filantropía'
+  | 'Banca de desarrollo'
+  | 'VC impacto'
+  | 'Aceleradora';
+
+export type FundingStage = 'funders' | 'theses' | 'reconcile' | 'dofa';
+export type FundingMode = 'catalog' | 'web';
+export type FundingGeography = 'proyecto' | 'latam' | 'global';
+
+export interface FundingFilters {
+  /** Tipos priorizados; una lista vacía incluye todos. */
+  types: FunderType[];
+  geography: FundingGeography;
+  /** Solo fuentes verificadas o catálogo curado. */
+  onlyVerified: boolean;
+}
+
+export interface FunderSource {
+  title: string;
+  url: string;
+  /** Fecha ISO en que se consultó la fuente; vacía si proviene de un catálogo sin consulta. */
+  accessedAt: string;
+}
+
+export interface FunderTicket {
+  min: number | null;
+  max: number | null;
+  /** Moneda original del rango; no se convierte. */
+  currency: string;
+}
+
+export interface FunderCriterion {
+  id: string;
+  label: string;
+  /** Peso relativo; se normaliza en código. */
+  weight: number;
+  requirement: string;
+  evidenceRequired: string;
+}
+
+export type FitRating = 0 | 1 | 2 | 3;
+export type FitConfidence = 'Alta' | 'Media' | 'Baja';
+
+export interface FitDimension {
+  id: string;
+  label: string;
+  rating: FitRating;
+  note: string;
+}
+
+export interface FitAssessment {
+  /** 0–100, calculado en código a partir de las dimensiones. */
+  score: number;
+  eligible: boolean;
+  blockers: string[];
+  confidence: FitConfidence;
+  dimensions: FitDimension[];
+  rationale: string;
+}
+
+export type FunderStatus = 'prioridad' | 'evaluar' | 'descartado';
+
+export interface Funder {
+  id: string;
+  name: string;
+  type: FunderType;
+  country: string;
+  region: string;
+  website: string;
+  /** Tesis de inversión o lineamientos de evaluación priorizados. */
+  thesis: string;
+  thesisBasis: 'declarada' | 'inferida';
+  focusAreas: string[];
+  instruments: string[];
+  ticket: FunderTicket;
+  /** Fecha o periodo de la convocatoria; null si no hay fuente o está por confirmar. */
+  deadline: string | null;
+  eligibility: string[];
+  criteria: FunderCriterion[];
+  documents: string[];
+  sources: FunderSource[];
+  /** Tiene al menos una fuente válida registrada. */
+  verified: boolean;
+  fit: FitAssessment;
+  status: FunderStatus;
+  /** Elegido por el analista para análisis profundo. */
+  selected: boolean;
+  discardReason?: string;
+}
+
+export type ImprovementSection =
+  | 'resumen'
+  | 'marco-logico'
+  | 'actividades'
+  | 'cronograma'
+  | 'presupuesto'
+  | 'involucrados';
+
+export type GapStatus = 'cumple' | 'parcial' | 'no cumple' | 'sin evidencia';
+
+export interface GapImprovement {
+  action: string;
+  section: ImprovementSection;
+  suggestedText: string;
+  impact: 'Alto' | 'Medio' | 'Bajo';
+  effort: 'Alto' | 'Medio' | 'Bajo';
+}
+
+export interface ReconciliationGap {
+  criterionId: string;
+  criterionLabel: string;
+  requirement: string;
+  projectEvidence: string;
+  status: GapStatus;
+  gap: string;
+  improvement: GapImprovement;
+}
+
+export interface FunderReconciliation {
+  funderId: string;
+  alignment: ReconciliationGap[];
+  tailoredSummary: string;
+  cofinancingNotes: string[];
+}
+
+export interface QuickWin {
+  action: string;
+  section: ImprovementSection;
+  impact: 'Alto' | 'Medio' | 'Bajo';
+  effort: 'Alto' | 'Medio' | 'Bajo';
+  funderIds: string[];
+}
+
+export interface Reconciliation {
+  /** Hash del expediente sobre el que se calculó la conciliación. */
+  basisHash: string;
+  lastRunAt: string;
+  byFunder: FunderReconciliation[];
+  quickWins: QuickWin[];
+  missingEvidence: string[];
+}
+
+export interface DofaItem {
+  id: string;
+  statement: string;
+  evidence: string;
+  priority: 'Alta' | 'Media' | 'Baja';
+  action: string;
+  /** Referencia breve: sección del expediente o financiador. */
+  source: string;
+}
+
+export type DofaStrategyType = 'FO' | 'FA' | 'DO' | 'DA';
+
+export interface DofaStrategy {
+  type: DofaStrategyType;
+  statement: string;
+  actions: string[];
+}
+
+export type DofaHorizon = '30 días' | '60 días' | '90 días';
+
+export interface DofaPlanItem {
+  horizon: DofaHorizon;
+  action: string;
+  owner: string;
+  result: string;
+}
+
+export interface Dofa {
+  strengths: DofaItem[];
+  weaknesses: DofaItem[];
+  opportunities: DofaItem[];
+  threats: DofaItem[];
+  strategies: DofaStrategy[];
+  plan: DofaPlanItem[];
+  openQuestions: string[];
+  /** Hash del expediente sobre el que se calculó la DOFA. */
+  basisHash?: string;
+  lastRunAt?: string;
+}
+
+export interface FundingResearch {
+  lastRunAt: string | null;
+  mode: FundingMode | null;
+  queries: string[];
+  sources: FunderSource[];
+  warning?: string;
+}
+
+export interface FundingState {
+  version: 1;
+  filters: FundingFilters;
+  stages: Record<FundingStage, StageState>;
+  research: FundingResearch;
+  funders: Funder[];
+  reconciliation: Reconciliation | null;
+  dofa: Dofa | null;
+}
+
 export interface Project {
   id: string;
   createdAt: string;
@@ -177,4 +383,5 @@ export interface Project {
   logframe: Logframe | null;
   activities: Activity[];
   budgetSettings: BudgetSettings;
+  funding: FundingState;
 }

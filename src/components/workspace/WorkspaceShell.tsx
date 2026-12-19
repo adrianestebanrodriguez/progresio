@@ -184,8 +184,8 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
   if (!project) return null;
 
   const base = `/proyecto/${project.id}`;
-  const segment = pathname.startsWith(`${base}/`) ? pathname.slice(base.length + 1).split('/')[0] : '';
-  const sectionKey = sectionKeyFromSegment(segment);
+  const remainder = pathname.startsWith(`${base}/`) ? pathname.slice(base.length + 1) : '';
+  const sectionKey = sectionKeyFromSegment(remainder);
   const hasData = project.activities.length > 0;
 
   const handleSignOut = async () => {

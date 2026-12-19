@@ -1,4 +1,13 @@
-import type { BuildStage, BudgetCategory, Currency, StageState } from './types';
+import type {
+  BuildStage,
+  BudgetCategory,
+  Currency,
+  FundingFilters,
+  FundingGeography,
+  FundingStage,
+  FunderType,
+  StageState,
+} from './types';
 
 export const CURRENCIES: Array<{ code: Currency; label: string; hint: string }> = [
   { code: 'COP', label: 'Pesos colombianos (COP)', hint: 'Montos sin decimales' },
@@ -89,5 +98,70 @@ export function emptyStageStates(): Record<BuildStage, StageState> {
     activities: { status: 'idle' },
     budget: { status: 'idle' },
     summary: { status: 'idle' },
+  };
+}
+
+/* ------------------------------- Financiación ------------------------------ */
+
+export const FUNDING_STAGES: Array<{
+  id: FundingStage;
+  label: string;
+  short: string;
+  description: string;
+}> = [
+  {
+    id: 'funders',
+    label: 'Radar de financiadores',
+    short: 'Financiadores',
+    description: 'Buscando fondos, tesis de inversión y criterios de elegibilidad.',
+  },
+  {
+    id: 'theses',
+    label: 'Análisis de tesis y criterios',
+    short: 'Tesis',
+    description: 'Profundizando en los criterios de evaluación de los fondos seleccionados.',
+  },
+  {
+    id: 'reconcile',
+    label: 'Conciliación del expediente',
+    short: 'Conciliación',
+    description: 'Contrastando el expediente con cada tesis y proponiendo mejoras.',
+  },
+  {
+    id: 'dofa',
+    label: 'DOFA para el analista',
+    short: 'DOFA',
+    description: 'Sintetizando fortalezas, debilidades, oportunidades, amenazas y estrategias.',
+  },
+];
+
+export const FUNDER_TYPES: FunderType[] = [
+  'Cooperación',
+  'Multilateral',
+  'Público',
+  'Filantropía',
+  'Banca de desarrollo',
+  'VC impacto',
+  'Aceleradora',
+];
+
+export const FUNDING_GEOGRAPHIES: Array<{ id: FundingGeography; label: string }> = [
+  { id: 'proyecto', label: 'País y región del proyecto + fondos globales' },
+  { id: 'latam', label: 'Latinoamérica y fondos globales' },
+  { id: 'global', label: 'Cobertura global' },
+];
+
+export const DEFAULT_FUNDING_FILTERS: FundingFilters = {
+  types: [],
+  geography: 'proyecto',
+  onlyVerified: false,
+};
+
+export function emptyFundingStageStates(): Record<FundingStage, StageState> {
+  return {
+    funders: { status: 'idle' },
+    theses: { status: 'idle' },
+    reconcile: { status: 'idle' },
+    dofa: { status: 'idle' },
   };
 }

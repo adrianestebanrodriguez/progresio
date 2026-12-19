@@ -171,6 +171,105 @@ function mapError(err: unknown, model: string): AiError {
   );
 }
 
+export interface GroundedRequest {
+  system?: string;
+  user: string;
+  /** Modelo preferido; si falla se prueban los respaldos de getModelCandidates(). */
+  model?: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+}
+
+export interface GroundedSource {
+  title: string;
+  url: string;
+}
+
+export interface GroundedResult {
+  text: string;
+  sources: GroundedSource[];
+  queries: string[];
+  model: string;
+}
+
+function cleanHttpUrl(value: string | undefined): string {
+  const url = (value ?? '').trim();
+  return /^https?:\/\/\S+$/i.test(url) ? url : '';
+}
+
+/**
+ * Búsqueda web con grounding de Google Search. Devuelve el texto libre y las
+ * fuentes citadas en `groundingMetadata` (URLs reales devueltas por la API).
+ * No usa salida JSON: la extracción estructurada se hace en una segunda llamada
+ * que solo puede referenciar estas fuentes.
+ */
+export async function generateGrounded(req: GroundedRequest): Promise<GroundedResult> {
+  const ai = getClient();
+  const configured = getModelCandidates();
+  const preferred = req.model?.trim();
+  const models = preferred ? Array.from(new Set([preferred, ...configured])) : configured;
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  let lastError: unknown = null;
+  let calls = 0;
+
+  while (calls < Math.min(3, MAX_CALLS)) {
+    const remaining = deadline - Date.now();
+    if (remaining < 3_000) break;
+    const model = models[calls % models.length];
+    calls += 1;
+    const timeout = Math.min(REQUEST_TIMEOUT_MS, remaining);
+    const started = Date.now();
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents: req.user,
+          config: {
+            ...(req.system ? { systemInstruction: req.system } : {}),
+            tools: [{ googleSearch: {} }],
+            temperature: req.temperature ?? 0.4,
+            maxOutputTokens: req.maxOutputTokens ?? 4096,
+          },
+        }),
+        timeout,
+        `El modelo ${model} no respondió en ${Math.round(timeout / 1000)} s.`,
+      );
+      const text = (response.text ?? '').trim();
+      const meta = response.candidates?.[0]?.groundingMetadata;
+      const sources: GroundedSource[] = [];
+      const seen = new Set<string>();
+      for (const chunk of meta?.groundingChunks ?? []) {
+        const web = chunk.web;
+        const url = cleanHttpUrl(web?.uri);
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        const title = (web?.title ?? '').trim() || new URL(url).hostname;
+        sources.push({ title, url });
+      }
+      const queries = (meta?.webSearchQueries ?? []).map((q) => q.trim()).filter(Boolean);
+      console.log(
+        `[ai] grounded model=${model} call=${calls} ms=${Date.now() - started} chars=${text.length} sources=${sources.length}`,
+      );
+      if (!text && sources.length === 0) {
+        lastError = new AiError('La búsqueda web no devolvió resultados.', 502);
+        continue;
+      }
+      return { text, sources, queries, model };
+    } catch (err) {
+      lastError = err;
+      const status = extractStatus(err);
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`[ai] grounded error modelo=${model} (llamada ${calls}): ${message.slice(0, 300)}`);
+      if (status === 400 || status === 401 || status === 403) break;
+      if (!(err instanceof TimeoutError) && calls < models.length) {
+        await sleep(Math.min(1500 * calls, 3000));
+      }
+    }
+  }
+
+  throw mapError(lastError, models[0]);
+}
+
 /**
  * Llama a Gemini con salida JSON, valida con Zod y reintenta con corrección si hace falta.
  * Si un modelo falla por saturación, lentitud o falta de disponibilidad, rota al siguiente

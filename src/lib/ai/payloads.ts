@@ -2,14 +2,25 @@ import type {
   Alternative,
   BuildStage,
   Currency,
+  FundingFilters,
+  FundingMode,
+  FundingStage,
+  Funder,
   ObjectiveTree,
   ProblemTree,
   Project,
   ProjectBrief,
+  Reconciliation,
 } from '../types';
 import { computeBudget } from '../budget';
+import type { CatalogFunder } from '../funding/catalog';
+import { FUNDER_CATALOG } from '../funding/catalog';
+import { selectCatalogCandidates } from '../funding/discovery';
+import { buildFundingContext, type FundingProjectContext } from '../funding/evidence';
+import { buildFunderProfile, type FunderProfile } from '../funding/profile';
+import { shortlistFunders } from '../funding/score';
 
-export type AiStage = 'alternatives' | BuildStage;
+export type AiStage = 'alternatives' | BuildStage | FundingStage;
 
 export interface AlternativeCore {
   title: string;
@@ -99,6 +110,37 @@ export interface SummaryPayload {
   instruction?: string;
 }
 
+/* ------------------------------ Financiación ----------------------------- */
+
+export interface FundersPayload {
+  mode: FundingMode;
+  profile: FunderProfile;
+  filters: FundingFilters;
+  context: FundingProjectContext;
+  /** Candidatos curados preseleccionados por filtros (modo catálogo o híbrido). */
+  candidates: CatalogFunder[];
+  instruction?: string;
+}
+
+export interface ThesesPayload {
+  context: FundingProjectContext;
+  funders: Funder[];
+  instruction?: string;
+}
+
+export interface ReconcilePayload {
+  context: FundingProjectContext;
+  funders: Funder[];
+  instruction?: string;
+}
+
+export interface DofaPayload {
+  context: FundingProjectContext;
+  funders: Funder[];
+  reconciliation: Reconciliation | null;
+  instruction?: string;
+}
+
 export type StagePayloadMap = {
   alternatives: AlternativesPayload;
   stakeholders: StakeholdersPayload;
@@ -107,6 +149,10 @@ export type StagePayloadMap = {
   activities: ActivitiesPayload;
   budget: BudgetPayload;
   summary: SummaryPayload;
+  funders: FundersPayload;
+  theses: ThesesPayload;
+  reconcile: ReconcilePayload;
+  dofa: DofaPayload;
 };
 
 function alternativeCore(a: Alternative): AlternativeCore {
@@ -280,4 +326,61 @@ export function buildStagePayload<S extends BuildStage>(
     default:
       throw new Error(`Etapa desconocida: ${String(stage)}`);
   }
+}
+
+/* --------------------------- Payloads de financiación --------------------------- */
+
+const CATALOG_CANDIDATE_LIMIT = 8;
+
+export function buildFundersPayload(
+  project: Project,
+  mode: FundingMode,
+  instruction?: string,
+): FundersPayload {
+  const profile = buildFunderProfile(project);
+  const filters = project.funding.filters;
+  const candidates = selectCatalogCandidates(FUNDER_CATALOG, profile, filters, CATALOG_CANDIDATE_LIMIT);
+  return {
+    mode,
+    profile,
+    filters,
+    context: buildFundingContext(project),
+    candidates,
+    instruction: cleanInstruction(instruction),
+  };
+}
+
+function requireAnalysisFunders(project: Project): Funder[] {
+  const funders = project.funding.funders;
+  if (funders.length === 0) throw new Error('Primero genera el radar de financiadores.');
+  const shortlist = shortlistFunders(funders, 5);
+  if (shortlist.length === 0) throw new Error('No hay financiadores elegibles para analizar.');
+  return shortlist;
+}
+
+export function buildThesesPayload(project: Project, instruction?: string): ThesesPayload {
+  return {
+    context: buildFundingContext(project),
+    funders: requireAnalysisFunders(project),
+    instruction: cleanInstruction(instruction),
+  };
+}
+
+export function buildReconcilePayload(project: Project, instruction?: string): ReconcilePayload {
+  const funders = requireAnalysisFunders(project);
+  return {
+    context: buildFundingContext(project),
+    funders,
+    instruction: cleanInstruction(instruction),
+  };
+}
+
+export function buildDofaPayload(project: Project, instruction?: string): DofaPayload {
+  const funders = requireAnalysisFunders(project);
+  return {
+    context: buildFundingContext(project),
+    funders,
+    reconciliation: project.funding.reconciliation,
+    instruction: cleanInstruction(instruction),
+  };
 }
