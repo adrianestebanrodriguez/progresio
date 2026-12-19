@@ -17,10 +17,19 @@ class TimeoutError extends Error {
   }
 }
 
-/** Modelo principal por defecto (GA en la familia Flash). */
-const DEFAULT_MODEL = 'gemini-3-flash-preview';
-/** Modelos alternativos si el principal está saturado, no existe o no responde. */
-const DEFAULT_FALLBACK_MODELS = ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
+/** Modelo principal por defecto (estable de la familia Flash; los preview tienen límites más bajos). */
+const DEFAULT_MODEL = 'gemini-3.6-flash';
+/**
+ * Modelos alternativos si el principal está saturado, no existe o no responde.
+ * Todos soportan búsqueda con Google (grounding) y salida JSON estructurada,
+ * y abarcan generaciones distintas para repartir la carga entre cuotas.
+ */
+const DEFAULT_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-helium',
+  'gemini-3.1-flash-lite',
+];
 
 /** Tiempo máximo por llamada individual a Gemini. */
 const REQUEST_TIMEOUT_MS = 75_000;
@@ -136,6 +145,11 @@ function extractStatus(err: unknown): number | null {
   return null;
 }
 
+/** Estados en los que rotar de modelo no ayuda: credenciales o permisos de la clave. */
+export function isFatalAuthError(status: number | null): boolean {
+  return status === 401 || status === 403;
+}
+
 function mapError(err: unknown, model: string): AiError {
   if (err instanceof AiError) return err;
   if (err instanceof TimeoutError) {
@@ -145,13 +159,19 @@ function mapError(err: unknown, model: string): AiError {
   const raw = err instanceof Error ? err.message : String(err);
   if (status === 404) {
     return new AiError(
-      `El modelo de IA configurado (${model}) no está disponible con esta clave. Revisa GEMINI_MODEL.`,
+      `El modelo de IA configurado (${model}) no está disponible con esta clave. Revisa GEMINI_MODEL y GEMINI_FALLBACK_MODELS.`,
+      502,
+    );
+  }
+  if (status === 400) {
+    return new AiError(
+      'Ninguno de los modelos de IA configurados aceptó la solicitud. Revisa GEMINI_MODEL y GEMINI_FALLBACK_MODELS: el modelo puede no existir con esta clave, no soportar la búsqueda con Google o haber sido deprecado.',
       502,
     );
   }
   if (status === 429) {
     return new AiError(
-      'El servicio de IA está saturado o se agotó la cuota por ahora. Espera un momento y vuelve a intentarlo.',
+      'El servicio de IA está saturado o se agotó la cuota del modelo (por minuto o diaria). Espera unos minutos y vuelve a intentarlo; si persiste, revisa los límites en Google AI Studio.',
       503,
     );
   }
@@ -212,7 +232,7 @@ export async function generateGrounded(req: GroundedRequest): Promise<GroundedRe
   let lastError: unknown = null;
   let calls = 0;
 
-  while (calls < Math.min(3, MAX_CALLS)) {
+  while (calls < Math.min(models.length, MAX_CALLS)) {
     const remaining = deadline - Date.now();
     if (remaining < 3_000) break;
     const model = models[calls % models.length];
@@ -260,7 +280,9 @@ export async function generateGrounded(req: GroundedRequest): Promise<GroundedRe
       const status = extractStatus(err);
       const message = err instanceof Error ? err.message : String(err);
       console.warn(`[ai] grounded error modelo=${model} (llamada ${calls}): ${message.slice(0, 300)}`);
-      if (status === 400 || status === 401 || status === 403) break;
+      // Solo credenciales/permisos abortan: un 400 (p. ej. modelo sin soporte de
+      // grounding o deprecado) rota al siguiente modelo de la lista.
+      if (isFatalAuthError(status)) break;
       if (!(err instanceof TimeoutError) && calls < models.length) {
         await sleep(Math.min(1500 * calls, 3000));
       }
@@ -336,10 +358,15 @@ export async function generateStructured<T>(req: StructuredRequest<T>): Promise<
       const status = extractStatus(err);
       const message = err instanceof Error ? err.message : String(err);
       console.warn(`[ai] error modelo=${model} (llamada ${calls}): ${message.slice(0, 300)}`);
-      // Errores de configuración o credenciales: rotar no ayuda.
-      if (status === 400 || status === 401 || status === 403) break;
+      // Solo credenciales/permisos abortan; un 400 (esquema no soportado por el
+      // modelo o modelo deprecado) rota al siguiente de la lista.
+      if (isFatalAuthError(status)) break;
       if (models.length > 1) {
         modelIdx = (modelIdx + 1) % models.length;
+        // Saturación o cuota: pequeña espera antes de probar el siguiente modelo.
+        if ((status === 429 || status === 503) && !(err instanceof TimeoutError)) {
+          await sleep(Math.min(1000 * calls, 3000));
+        }
       } else if (!(err instanceof TimeoutError)) {
         await sleep(Math.min(1500 * calls, 4000));
       }

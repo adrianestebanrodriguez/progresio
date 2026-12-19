@@ -199,7 +199,7 @@ Navegador (React client components)
   3. Parsea JSON (limpiando cercas de código si aparecen) y valida con Zod (`src/lib/ai/schemas.ts`).
   4. Si falla, reintenta (máx. 2 intentos) enviando el error de validación como corrección.
   5. Temperatura 0.8–1.0 según etapa; `maxOutputTokens` acorde al tamaño esperado.
-- Modelo: `GEMINI_MODEL` (por defecto `gemini-3-flash-preview`), con respaldos automáticos `GEMINI_FALLBACK_MODELS` (por defecto `gemini-flash-lite-latest`, `gemini-3.1-flash-lite`, `gemini-flash-latest`) cuando el principal devuelve saturación, lentitud o no está disponible.
+- Modelo: `GEMINI_MODEL` (por defecto `gemini-3.6-flash`, estable), con respaldos automáticos `GEMINI_FALLBACK_MODELS` (por defecto `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-helium`, `gemini-3.1-flash-lite`) cuando el principal devuelve saturación (503/429), rechaza la solicitud (400, p. ej. sin soporte de grounding o deprecado), es lento o no está disponible (404). Solo 401/403 (credenciales) abortan la rotación; ante 429/503 hay una espera breve antes de probar el siguiente modelo.
 - Límite de ejecución: `export const maxDuration = 300` (con presupuesto interno de 240 s y 75 s máximos por llamada a Gemini).
 
 ### 5.2 Etapas y contenido
