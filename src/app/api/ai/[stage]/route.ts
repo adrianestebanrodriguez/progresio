@@ -320,10 +320,13 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         }
 
         const started = Date.now();
+        // Presupuesto compartido: 240 s - ya transcurrido, con margen de 30 s para Vercel.
+        const sharedDeadline = Date.now() + 210_000;
         const queries = buildSearchQueries(payload.profile, payload.filters);
         const grounded = await generateGrounded({
           ...buildFundingSearchPrompt(payload.profile, payload.filters),
           model: process.env.FUNDING_SEARCH_MODEL?.trim() || undefined,
+          deadlineMs: sharedDeadline,
         });
         const groundedSources: FunderSource[] = dedupeSources(
           grounded.sources.map((s) => normalizeSource({ title: s.title, url: s.url, accessedAt: now })),
@@ -338,6 +341,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
           ...buildWebExtractionPrompt(payload, groundedSources, grounded.text),
           jsonSchema: webFundersJsonSchema,
           zod: webFundersResponseSchema,
+          deadlineMs: sharedDeadline,
         });
         const webFunders = normalizeWebFunders(extraction, groundedSources, now, max);
         const warnings: string[] = [];
@@ -348,12 +352,14 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         // Híbrido: además de la búsqueda web se evalúa el shortlist del catálogo curado.
         let catalogFunders: Funder[] = [];
         const elapsed = Date.now() - started;
-        if (candidates.length > 0 && elapsed < 120_000) {
+        const remainingForCatalog = Math.max(0, sharedDeadline - Date.now());
+        if (candidates.length > 0 && remainingForCatalog > 30_000) {
           try {
             const res = await generateStructured({
               ...buildCatalogAssessmentPrompt(payload, candidates),
               jsonSchema: catalogAssessmentsJsonSchema,
               zod: catalogAssessmentsResponseSchema,
+              deadlineMs: sharedDeadline,
             });
             catalogFunders = normalizeCatalogFunders(res, candidates);
           } catch (err) {

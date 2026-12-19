@@ -86,6 +86,12 @@ export interface StructuredRequest<T> {
   zod: ZodType<T>;
   temperature?: number;
   maxOutputTokens?: number;
+  /**
+   * Fecha límite absoluta (epoch ms) compartida entre las fases de una misma
+   * petición HTTP (p. ej. radar web: búsqueda + extracción + híbrido) para que
+   * el total quepa dentro de maxDuration de la función.
+   */
+  deadlineMs?: number;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -150,6 +156,42 @@ export function isFatalAuthError(status: number | null): boolean {
   return status === 401 || status === 403;
 }
 
+/** Etiqueta corta en español del motivo de fallo de un intento (para el diagnóstico al usuario). */
+export function describeAiStatus(status: number | null, timedOut = false): string {
+  if (timedOut) return 'tiempo agotado';
+  switch (status) {
+    case 400:
+      return 'solicitud rechazada';
+    case 401:
+      return 'clave inválida';
+    case 403:
+      return 'sin permisos';
+    case 404:
+      return 'no disponible';
+    case 429:
+      return 'cuota/saturación';
+    case 503:
+      return 'saturado';
+    default:
+      return status ? `error ${status}` : 'error desconocido';
+  }
+}
+
+const MAX_ATTEMPT_SUMMARY = 400;
+
+/** Adjunta al mensaje final el resumen de intentos fallidos (modelo + motivo). */
+function withAttemptSummary(base: AiError, attempts: string[]): AiError {
+  if (attempts.length === 0) return base;
+  let summary = attempts.join('; ');
+  if (summary.length > MAX_ATTEMPT_SUMMARY) summary = `${summary.slice(0, MAX_ATTEMPT_SUMMARY)}…`;
+  return new AiError(`${base.message} (Intentos: ${summary})`, base.status);
+}
+
+function resolveDeadline(deadlineMs: number | undefined): number {
+  if (deadlineMs && Number.isFinite(deadlineMs) && deadlineMs > Date.now()) return deadlineMs;
+  return Date.now() + TOTAL_BUDGET_MS;
+}
+
 function mapError(err: unknown, model: string): AiError {
   if (err instanceof AiError) return err;
   if (err instanceof TimeoutError) {
@@ -198,6 +240,8 @@ export interface GroundedRequest {
   model?: string;
   temperature?: number;
   maxOutputTokens?: number;
+  /** Fecha límite absoluta (epoch ms) compartida entre las fases de la petición. */
+  deadlineMs?: number;
 }
 
 export interface GroundedSource {
@@ -228,9 +272,10 @@ export async function generateGrounded(req: GroundedRequest): Promise<GroundedRe
   const configured = getModelCandidates();
   const preferred = req.model?.trim();
   const models = preferred ? Array.from(new Set([preferred, ...configured])) : configured;
-  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  const deadline = resolveDeadline(req.deadlineMs);
   let lastError: unknown = null;
   let calls = 0;
+  const attempts: string[] = [];
 
   while (calls < Math.min(models.length, MAX_CALLS)) {
     const remaining = deadline - Date.now();
@@ -272,16 +317,16 @@ export async function generateGrounded(req: GroundedRequest): Promise<GroundedRe
       );
       if (!text && sources.length === 0) {
         lastError = new AiError('La búsqueda web no devolvió resultados.', 502);
+        attempts.push(`${model}: sin resultados`);
         continue;
       }
       return { text, sources, queries, model };
     } catch (err) {
       lastError = err;
       const status = extractStatus(err);
-      const message = err instanceof Error ? err.message : String(err);
-      console.warn(`[ai] grounded error modelo=${model} (llamada ${calls}): ${message.slice(0, 300)}`);
-      // Solo credenciales/permisos abortan: un 400 (p. ej. modelo sin soporte de
-      // grounding o deprecado) rota al siguiente modelo de la lista.
+      const timedOut = err instanceof TimeoutError;
+      console.warn(`[ai] grounded error modelo=${model} (llamada ${calls}): ${err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300)}`);
+      attempts.push(`${model}: ${describeAiStatus(status, timedOut)}`);
       if (isFatalAuthError(status)) break;
       if (!(err instanceof TimeoutError) && calls < models.length) {
         await sleep(Math.min(1500 * calls, 3000));
@@ -289,7 +334,7 @@ export async function generateGrounded(req: GroundedRequest): Promise<GroundedRe
     }
   }
 
-  throw mapError(lastError, models[0]);
+  throw withAttemptSummary(mapError(lastError, models[0]), attempts);
 }
 
 /**
@@ -300,7 +345,7 @@ export async function generateGrounded(req: GroundedRequest): Promise<GroundedRe
 export async function generateStructured<T>(req: StructuredRequest<T>): Promise<T> {
   const ai = getClient();
   const models = getModelCandidates();
-  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  const deadline = resolveDeadline(req.deadlineMs);
   let modelIdx = 0;
   let calls = 0;
   let validationFailures = 0;
@@ -308,6 +353,7 @@ export async function generateStructured<T>(req: StructuredRequest<T>): Promise<
   let lastModel = models[0];
   let lastApiError: unknown = null;
   let lastValidation: string | null = null;
+  const attempts: string[] = [];
 
   const rotateModel = () => {
     if (models.length > 1) modelIdx = (modelIdx + 1) % models.length;
@@ -356,10 +402,10 @@ export async function generateStructured<T>(req: StructuredRequest<T>): Promise<
       validationFailures = 0;
       correction = '';
       const status = extractStatus(err);
+      const timedOut = err instanceof TimeoutError;
       const message = err instanceof Error ? err.message : String(err);
       console.warn(`[ai] error modelo=${model} (llamada ${calls}): ${message.slice(0, 300)}`);
-      // Solo credenciales/permisos abortan; un 400 (esquema no soportado por el
-      // modelo o modelo deprecado) rota al siguiente de la lista.
+      attempts.push(`${model}: ${describeAiStatus(status, timedOut)}`);
       if (isFatalAuthError(status)) break;
       if (models.length > 1) {
         modelIdx = (modelIdx + 1) % models.length;
@@ -380,6 +426,7 @@ export async function generateStructured<T>(req: StructuredRequest<T>): Promise<
       validationFailures += 1;
       correction = lastValidation;
       console.warn(`[ai] respuesta truncada modelo=${model} (llamada ${calls})`);
+      attempts.push(`${model}: truncado`);
       if (validationFailures >= MAX_VALIDATION_FAILURES_PER_MODEL) rotateModel();
       continue;
     }
@@ -392,6 +439,7 @@ export async function generateStructured<T>(req: StructuredRequest<T>): Promise<
       validationFailures += 1;
       correction = lastValidation;
       console.warn(`[ai] validación falló modelo=${model} (llamada ${calls}): ${lastValidation}`);
+      attempts.push(`${model}: validación (${lastValidation.slice(0, 80)})`);
       if (validationFailures >= MAX_VALIDATION_FAILURES_PER_MODEL) rotateModel();
     } catch (err) {
       lastValidation = err instanceof Error ? err.message : 'JSON inválido o incompleto';
@@ -399,16 +447,20 @@ export async function generateStructured<T>(req: StructuredRequest<T>): Promise<
       validationFailures += 1;
       correction = 'JSON inválido o incompleto';
       console.warn(`[ai] JSON inválido modelo=${model} (llamada ${calls}): ${lastValidation}`);
+      attempts.push(`${model}: JSON inválido`);
       if (validationFailures >= MAX_VALIDATION_FAILURES_PER_MODEL) rotateModel();
     }
   }
 
-  if (lastApiError) throw mapError(lastApiError, lastModel);
+  if (lastApiError) throw withAttemptSummary(mapError(lastApiError, lastModel), attempts);
   if (lastValidation) {
-    throw new AiError(
-      `La IA no devolvió un resultado válido tras varios intentos (${lastValidation}). Vuelve a intentarlo.`,
-      502,
+    throw withAttemptSummary(
+      new AiError(
+        `La IA no devolvió un resultado válido tras varios intentos (${lastValidation}). Vuelve a intentarlo.`,
+        502,
+      ),
+      attempts,
     );
   }
-  throw new AiError('El servicio de IA no respondió correctamente. Inténtalo de nuevo.', 502);
+  throw withAttemptSummary(new AiError('El servicio de IA no respondió correctamente. Inténtalo de nuevo.', 502), attempts);
 }
