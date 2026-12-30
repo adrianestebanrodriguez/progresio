@@ -24,8 +24,13 @@ const DEFAULT_MODEL = 'qwen/qwen4-35b-a3b';
 const DEFAULT_FALLBACK_MODELS = ['poolside/laguna-xs-2.1', 'nvidia/nemotron-3.5-lightning-30b-a3b'];
 const DEFAULT_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 
-/** Tiempo máximo por llamada individual a NVIDIA. */
-const REQUEST_TIMEOUT_MS = 75_000;
+/**
+ * Presupuesto del primer intento: como mínimo 60 s y como máximo 180 s, y en
+ * torno al 62 % del tiempo restante (los intentos siguientes usan todo lo que
+ * queda). Con streaming, un modelo que genera sin parar puede aprovechar su
+ * presupuesto completo; el corte de 75 s de Gemini dejaba fuera extracciones
+ * grandes que NVIDIA tarda ~60 tokens/s en producir.
+ */
 /** Tiempo máximo total por petición (debajo de maxDuration = 300 s de la ruta). */
 const TOTAL_BUDGET_MS = 240_000;
 /** Llamadas totales máximas (incluye reintentos y cambios de modelo). */
@@ -146,9 +151,13 @@ function mapNvidiaError(err: unknown, model: string): AiError {
 interface ChatCompletionChunk {
   choices?: Array<{
     message?: { content?: unknown };
+    delta?: { content?: unknown };
     finish_reason?: string | null;
   }>;
 }
+
+/** Silencio máximo entre chunks con streaming antes de abortar el intento. */
+const STREAM_IDLE_TIMEOUT_MS = 75_000;
 
 function contentToText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -177,14 +186,27 @@ async function callNvidiaChat(args: {
   timeoutMs: number;
 }): Promise<{ text: string; finishReason?: string }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(1, args.timeoutMs));
+  let abortReason: 'timeout' | 'idle' | null = null;
+  const overallTimer = setTimeout(() => {
+    abortReason = 'timeout';
+    controller.abort();
+  }, Math.max(1, args.timeoutMs));
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  const armIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      abortReason = 'idle';
+      controller.abort();
+    }, STREAM_IDLE_TIMEOUT_MS);
+  };
+  armIdleTimer();
   try {
     const response = await fetch(`${getBaseUrl()}/chat/completions`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${args.apiKey}`,
         'Content-Type': 'application/json',
-        Accept: 'application/json',
+        Accept: 'text/event-stream',
       },
       body: JSON.stringify({
         model: args.model,
@@ -194,7 +216,12 @@ async function callNvidiaChat(args: {
         ],
         temperature: args.temperature,
         max_tokens: args.maxOutputTokens,
-        stream: false,
+        stream: true,
+        // Qwen (y otros híbridos) queman gran parte del presupuesto en tokens
+        // de razonamiento ocultos; para salida JSON estructurada no se usan.
+        ...(args.model.toLowerCase().includes('qwen')
+          ? { chat_template_kwargs: { enable_thinking: false } }
+          : {}),
       }),
       signal: controller.signal,
     });
@@ -207,11 +234,71 @@ async function callNvidiaChat(args: {
       }
       throw new NvidiaHttpError(response.status, `HTTP ${response.status} ${detail}`.trim());
     }
-    const payload = (await response.json()) as ChatCompletionChunk;
-    const choice = payload.choices?.[0];
-    return { text: contentToText(choice?.message?.content), finishReason: choice?.finish_reason ?? undefined };
+
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!response.body || contentType.includes('application/json')) {
+      const payload = (await response.json()) as ChatCompletionChunk;
+      const choice = payload.choices?.[0];
+      return { text: contentToText(choice?.message?.content), finishReason: choice?.finish_reason ?? undefined };
+    }
+
+    // Streaming SSE: acumula los delta de contenido. El timeout global del
+    // intento lo marca el llamador; aquí solo se aborta por silencio
+    // prolongado (sin chunks) para rotar de modelo sin esperar al límite.
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let text = '';
+    let finishReason: string | undefined;
+    let done = false;
+    try {
+      while (!done) {
+        const { done: streamDone, value } = await reader.read();
+        if (streamDone) break;
+        armIdleTimer();
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const data = trimmed.slice(5).trim();
+          if (data === '[DONE]') {
+            done = true;
+            break;
+          }
+          try {
+            const chunk = JSON.parse(data) as ChatCompletionChunk;
+            const choice = chunk.choices?.[0];
+            text += contentToText(choice?.delta?.content ?? choice?.message?.content);
+            if (choice?.finish_reason) finishReason = choice.finish_reason;
+          } catch {
+            // línea parcial o keep-alive: se ignora
+          }
+        }
+      }
+    } catch (err) {
+      if (abortReason && controller.signal.aborted) {
+        const timeoutErr = new Error(
+          abortReason === 'idle'
+            ? `sin tokens durante ${Math.round(STREAM_IDLE_TIMEOUT_MS / 1000)} s`
+            : 'tiempo total del intento agotado',
+        );
+        timeoutErr.name = 'AbortError';
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      try {
+        void reader.cancel().catch(() => undefined);
+      } catch {
+        // ya terminado
+      }
+    }
+    return { text, finishReason };
   } finally {
-    clearTimeout(timer);
+    clearTimeout(overallTimer);
+    if (idleTimer) clearTimeout(idleTimer);
   }
 }
 
@@ -247,7 +334,10 @@ export async function generateStructuredNvidia<T>(req: StructuredRequest<T>): Pr
     if (remaining < 3_000) break;
     const model = models[modelIdx];
     lastModel = model;
-    const timeout = Math.min(REQUEST_TIMEOUT_MS, remaining);
+    const timeout =
+      calls === 0
+        ? Math.min(remaining, Math.max(60_000, Math.min(180_000, Math.round(remaining * 0.62))))
+        : remaining;
     const userContent = correction
       ? `${req.user}\n\nCORRECCIÓN OBLIGATORIA: tu respuesta anterior no pasó la validación (${correction}). Devuelve de nuevo el objeto JSON COMPLETO corregido, sin texto adicional.`
       : req.user;

@@ -4,6 +4,23 @@ import { FIT_DIMENSIONS } from '../funding/score';
 
 const text = () => z.string().trim().min(1);
 const textList = (min: number, max: number) => z.array(text()).min(min).max(max);
+/** Listas secundarias tolerantes: en NVIDIA no hay esquema impuesto por API, así que un campo vacío u omitido no debe invalidar toda la respuesta. Los topes se recortan en vez de rechazar (como intIn). */
+const documentsList = () =>
+  z
+    .array(text())
+    .transform((arr) => arr.slice(0, 6))
+    .default([]);
+const cappedTextList = (max: number) =>
+  z
+    .array(text())
+    .transform((arr) => arr.slice(0, max))
+    .default([]);
+const sinDatoText = () =>
+  z
+    .string()
+    .trim()
+    .transform((v) => (v.length > 0 ? v : 'Sin dato en la fuente'))
+    .default('Sin dato en la fuente');
 const fitDimensionEnum = z.enum(FIT_DIMENSIONS.map((d) => d.id) as [string, ...string[]]);
 
 /** Entero dentro de un rango; si el modelo se sale del rango se recorta en vez de rechazar. */
@@ -180,26 +197,37 @@ export const summaryResponseSchema = z.object({
 
 /* ------------------------------ Financiación ----------------------------- */
 
-const fitOutputSchema = z.object({
-  ratings: z
-    .array(
-      z.object({
-        id: fitDimensionEnum,
-        rating: intIn(0, 3),
-        note: text(),
-      }),
-    )
-    .min(1)
-    .max(FIT_DIMENSIONS.length),
-  blockers: z.array(text()).max(4),
-  confidence: z.enum(['Alta', 'Media', 'Baja']),
-  rationale: text(),
-});
+const fitOutputSchema = z.preprocess(
+  (raw) => {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const r = raw as Record<string, unknown>;
+      if (!('ratings' in r) && Array.isArray(r.dimensions)) {
+        return { ...r, ratings: r.dimensions };
+      }
+    }
+    return raw;
+  },
+  z.object({
+    ratings: z
+      .array(
+        z.object({
+          id: fitDimensionEnum,
+          rating: intIn(0, 3),
+          note: text(),
+        }),
+      )
+      .min(1)
+      .transform((arr) => arr.slice(0, FIT_DIMENSIONS.length)),
+    blockers: z.array(text()).max(4),
+    confidence: z.enum(['Alta', 'Media', 'Baja']),
+    rationale: text(),
+  }),
+);
 
 const ticketOutputSchema = z.object({
-  min: z.string(),
-  max: z.string(),
-  currency: z.string(),
+  min: z.string().default(''),
+  max: z.string().default(''),
+  currency: z.string().default(''),
 });
 
 const criterionOutputSchema = z.object({
@@ -234,19 +262,25 @@ export const catalogAssessmentsResponseSchema = z.object({
 const webFunderOutputSchema = z.object({
   name: text(),
   type: funderTypeSchema,
-  country: text(),
-  region: text(),
-  website: z.string(),
+  country: sinDatoText(),
+  region: sinDatoText(),
+  website: z.string().default(''),
   thesis: text(),
-  thesisBasis: z.enum(['declarada', 'inferida']),
-  focusAreas: textList(1, 5),
-  instruments: textList(1, 4),
-  ticket: ticketOutputSchema,
-  deadline: z.string(),
-  eligibility: textList(1, 5),
-  documents: textList(1, 6),
-  sourceIndexes: z.array(intIn(1, 60)).min(1).max(4),
-  criteria: z.array(criterionOutputSchema).min(2).max(6),
+  thesisBasis: z.enum(['declarada', 'inferida']).default('inferida'),
+  focusAreas: cappedTextList(5),
+  instruments: cappedTextList(4),
+  ticket: ticketOutputSchema.default({ min: '', max: '', currency: '' }),
+  deadline: z.string().default(''),
+  eligibility: cappedTextList(5),
+  documents: documentsList(),
+  sourceIndexes: z
+    .array(intIn(1, 60))
+    .transform((arr) => arr.slice(0, 4))
+    .default([]),
+  criteria: z
+    .array(criterionOutputSchema)
+    .transform((arr) => arr.slice(0, 6))
+    .default([]),
   fit: fitOutputSchema,
 });
 
@@ -263,8 +297,11 @@ export const thesesResponseSchema = z.object({
         thesisBasis: z.enum(['declarada', 'inferida']),
         focusAreas: textList(1, 5),
         instruments: textList(1, 4),
-        criteria: z.array(criterionOutputSchema).min(2).max(6),
-        documents: textList(1, 6),
+        criteria: z
+          .array(criterionOutputSchema)
+          .min(2)
+          .transform((arr) => arr.slice(0, 6)),
+        documents: documentsList(),
         fit: fitOutputSchema,
       }),
     )

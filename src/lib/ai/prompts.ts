@@ -366,7 +366,8 @@ Escala: 0 = sin evidencia o incompatible; 1 = bajo; 2 = medio; 3 = alto.
 - blockers: SOLO requisitos duros de elegibilidad incumplidos (por ejemplo, país no elegible, figura legal incompatible, etapa del proyecto fuera de alcance). Si no hay impedimentos duros, deja [].
 - confidence: Alta, Media o Baja según la calidad y cantidad de fuentes.
 - rationale: 2 o 3 frases sobre el encaje global.
-- Debes incluir las 11 dimensiones, cada una exactamente una vez, con el id exacto.`;
+- Debes incluir las 11 dimensiones, cada una exactamente una vez, con el id exacto.
+- Forma JSON obligatoria de fit: {"ratings":[{"id":"<id exacto de dimensión>","rating":<entero 0-3>,"note":"<evidencia concreta>"}], "blockers":["..."], "confidence":"Alta|Media|Baja", "rationale":"..."}. La clave de las dimensiones es "ratings" (no "dimensions"); incluye las 11 entradas.`;
 
 function fundingContextBlock(c: FundingProjectContext): string {
   const s = c.summary;
@@ -557,18 +558,19 @@ EXTRACTOS RECUPERADOS DE LA BÚSQUEDA WEB (numerados igual que las fuentes)
 ${searchText || 'Sin extractos.'}
 
 TAREA
-Extrae fichas de financiadores REALES que aparezcan sustentados en las fuentes numeradas. Devuelve hasta 8 fichas (menos si no hay sustento suficiente) en el arreglo funders.
+Extrae fichas de financiadores REALES que aparezcan sustentados en las fuentes numeradas. Devuelve hasta 4 fichas (menos si no hay sustento suficiente) en el arreglo funders. Prioriza las mejor sustentadas por las fuentes.
 - sourceIndexes: entre 1 y 4 números de las fuentes que sustentan la ficha. Obligatorio; si un financiador no está en ninguna fuente numerada, no lo incluyas.
+- country y region: obligatorios en todas las fichas (texto). Si la fuente no indica país, usa el país predominante de la convocatoria o "Sin dato en la fuente"; region usa el ámbito (p. ej. "Colombia", "Latinoamérica" o "Global").
 - website: URL de la convocatoria o del financiador que coincida con una de las fuentes citadas.
 - type: exactamente uno de: Cooperación, Multilateral, Público, Filantropía, Banca de desarrollo, VC impacto, Aceleradora.
 - thesis: tesis de inversión o prioridades de evaluación según la fuente (2 o 3 frases). thesisBasis: "declarada" si la fuente la enuncia, "inferida" si la deduces de la fuente.
 - focusAreas (1–5), instruments (1–4), eligibility (1–5), documents (1–6).
 - ticket: min/max como texto numérico sin separadores ni símbolo (cadena vacía si no consta); currency código ISO de la moneda original; si no consta monto, deja los tres vacíos.
 - deadline: SOLO si la fuente indica fecha o periodo; si no consta, cadena vacía.
-- criteria: entre 2 y 6 criterios de evaluación del financiador, cada uno con label, requirement, evidenceRequired y weight (0.05–0.3).
-- fit: rúbrica de 11 dimensiones.
+- criteria: entre 2 y 4 criterios de evaluación del financiador, cada uno con label, requirement, evidenceRequired y weight (0.05–0.3).
+- fit: rúbrica de 11 dimensiones con la forma JSON obligatoria indicada abajo.
 ${fitRulesBlock()}${instructionBlock(p.instruction)}`;
-  return { system: FUNDING_SYSTEM, user, temperature: 0.4, maxOutputTokens: 16384 };
+  return { system: FUNDING_SYSTEM, user, temperature: 0.4, maxOutputTokens: 8192 };
 }
 
 export function buildThesesPrompt(p: ThesesPayload): PromptSpec {

@@ -138,6 +138,46 @@ describe('generateStructuredNvidia', () => {
     expect(body.model).toBe('qwen/qwen4-35b-a3b');
   });
 
+  it('consume streaming SSE y desactiva el razonamiento en modelos Qwen', async () => {
+    snapshotEnv();
+    process.env.NVIDIA_API_KEY = 'nvapi-test';
+    delete process.env.NVIDIA_MODEL;
+    delete process.env.NVIDIA_FALLBACK_MODELS;
+    const encoder = new TextEncoder();
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"delta":{"content":"{\\"ok\\":"},"finish_reason":null}]}\n\n' +
+              'data: {"choices":[{"delta":{"content":"true}"},"finish_reason":"stop"}]}\n\n' +
+              'data: [DONE]\n\n',
+          ),
+        );
+        controller.close();
+      },
+    });
+    const fetchMock = vi.fn(
+      async (_url: string, _init?: RequestInit) =>
+        new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+    );
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const out = await generateStructuredNvidia({
+      system: 'sistema',
+      user: 'usuario',
+      jsonSchema: {},
+      zod: z.object({ ok: z.literal(true) }),
+    });
+    expect(out).toEqual({ ok: true });
+    const init = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init[1].body)) as {
+      stream: boolean;
+      chat_template_kwargs?: { enable_thinking?: boolean };
+    };
+    expect(body.stream).toBe(true);
+    expect(body.chat_template_kwargs?.enable_thinking).toBe(false);
+  });
+
   it('rota al modelo de respaldo ante un 503 y luego valida', async () => {
     snapshotEnv();
     process.env.NVIDIA_API_KEY = 'nvapi-test';
