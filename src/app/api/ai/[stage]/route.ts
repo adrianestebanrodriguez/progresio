@@ -76,6 +76,7 @@ import type {
 import { FUNDER_CATALOG } from '@/lib/funding/catalog';
 import { selectCatalogCandidates } from '@/lib/funding/discovery';
 import { buildSearchQueries } from '@/lib/funding/profile';
+import { fundingCutoffISODate } from '@/lib/funding/recency';
 import { dedupeSources, normalizeSource } from '@/lib/funding/sources';
 import type { Funder, FunderSource } from '@/lib/types';
 
@@ -342,7 +343,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
           zod: webFundersResponseSchema,
           deadlineMs: sharedDeadline,
         });
-        const webFunders = normalizeWebFunders(extraction, groundedSources, now, max);
+        const webFunders = normalizeWebFunders(extraction, groundedSources, now, max, fundingCutoffISODate());
         const warnings: string[] = [];
         if (webFunders.length === 0) {
           warnings.push('La búsqueda web no produjo fichas con fuente verificable.');

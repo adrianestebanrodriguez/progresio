@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { generateStructuredNvidia, getNvidiaModelCandidates } from '../ai/nvidia';
 import { buildSearchDigest, parseTavilyResults } from '../ai/websearch';
+import {
+  dateOnlyKey,
+  fundingCutoffISODate,
+  isBeforeCutoff,
+} from '../funding/recency';
 
 const ENV_KEYS = ['NVIDIA_API_KEY', 'NVIDIA_MODEL', 'NVIDIA_FALLBACK_MODELS'] as const;
 const savedEnv = new Map<string, string | undefined>();
@@ -76,6 +81,46 @@ describe('parseTavilyResults', () => {
   it('devuelve vacío ante payloads inesperados', () => {
     expect(parseTavilyResults(null)).toEqual([]);
     expect(parseTavilyResults({ results: 'no' })).toEqual([]);
+  });
+
+  it('descarta resultados publicados antes del corte de vigencia y conserva los recientes y sin fecha', () => {
+    const hits = parseTavilyResults(
+      {
+        results: [
+          { title: 'Vieja', url: 'https://a.org/vieja', content: 'x', published_date: 'Tue, 11 Mar 2025 17:00:00 GMT' },
+          { title: 'Reciente', url: 'https://b.org/nueva', content: 'y', published_date: '2026-01-15T10:00:00Z' },
+          { title: 'Sin fecha', url: 'https://c.org/sinfecha', content: 'z', published_date: null },
+        ],
+      },
+      { minDate: '2025-06-30' },
+    );
+    expect(hits.map((h) => h.title)).toEqual(['Reciente', 'Sin fecha']);
+    expect(hits[0].publishedDate).toBe('2026-01-15');
+    expect(hits[1].publishedDate).toBeUndefined();
+  });
+});
+
+describe('recency (ventana de 18 meses)', () => {
+  it('calcula el corte restando 18 meses a la fecha actual', () => {
+    expect(fundingCutoffISODate(new Date(2026, 11, 30))).toBe('2025-06-30');
+    expect(fundingCutoffISODate(new Date(2026, 0, 5))).toBe('2024-07-05');
+  });
+
+  it('extrae fechas en formatos habituales', () => {
+    expect(dateOnlyKey('2026-09-30')).toBe('2026-09-30');
+    expect(dateOnlyKey('2026-09-30T15:00:00Z')).toBe('2026-09-30');
+    expect(dateOnlyKey('30 de septiembre de 2026')).toBe('2026-09-30');
+    expect(dateOnlyKey('30/09/2026')).toBe('2026-09-30');
+    expect(dateOnlyKey('Tue, 11 Mar 2025 17:00:00 GMT')).toBe('2025-03-11');
+    expect(dateOnlyKey('sin dato')).toBeNull();
+    expect(dateOnlyKey(null)).toBeNull();
+  });
+
+  it('marca como vencidos solo los deadlines anteriores al corte', () => {
+    expect(isBeforeCutoff('2020-01-15', '2025-06-30')).toBe(true);
+    expect(isBeforeCutoff('15 de enero de 2020', '2025-06-30')).toBe(true);
+    expect(isBeforeCutoff('2027-01-15', '2025-06-30')).toBe(false);
+    expect(isBeforeCutoff('sin dato', '2025-06-30')).toBe(false);
   });
 });
 

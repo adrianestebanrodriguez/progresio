@@ -1,4 +1,5 @@
 import { AiError } from './gemini';
+import { dateOnlyKey, fundingCutoffISODate } from '../funding/recency';
 import { isValidSourceUrl } from '../funding/sources';
 
 /**
@@ -15,6 +16,8 @@ export interface WebSearchHit {
   url: string;
   snippet: string;
   score?: number;
+  /** Fecha de publicación/actualización estimada por Tavily (YYYY-MM-DD), si se pudo detectar. */
+  publishedDate?: string;
 }
 
 export interface FundingWebSearchResult {
@@ -44,21 +47,34 @@ function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
 }
 
-/** Convierte la respuesta de Tavily en hits válidos (URL http(s) obligatoria). */
-export function parseTavilyResults(payload: unknown): WebSearchHit[] {
+/**
+ * Convierte la respuesta de Tavily en hits válidos (URL http(s) obligatoria).
+ * Descarta los hits con fecha de publicación conocida anterior a `minDate`
+ * (por defecto, el corte de vigencia de 18 meses del radar).
+ */
+export function parseTavilyResults(payload: unknown, opts?: { minDate?: string }): WebSearchHit[] {
+  const minDate = opts?.minDate ?? fundingCutoffISODate();
   if (!payload || typeof payload !== 'object') return [];
   const results = (payload as { results?: unknown }).results;
   if (!Array.isArray(results)) return [];
   const hits: WebSearchHit[] = [];
   for (const raw of results) {
     if (!raw || typeof raw !== 'object') continue;
-    const r = raw as { title?: unknown; url?: unknown; content?: unknown; score?: unknown };
+    const r = raw as {
+      title?: unknown;
+      url?: unknown;
+      content?: unknown;
+      score?: unknown;
+      published_date?: unknown;
+    };
     const url = typeof r.url === 'string' ? r.url.trim() : '';
     if (!isValidSourceUrl(url)) continue;
+    const publishedDate = dateOnlyKey(r.published_date) ?? undefined;
+    if (publishedDate && publishedDate < minDate) continue;
     const title = cleanText(r.title) || hostnameOf(url);
     const snippet = cleanText(r.content);
     const score = typeof r.score === 'number' && Number.isFinite(r.score) ? r.score : undefined;
-    hits.push({ title, url, snippet, score });
+    hits.push({ title, url, snippet, score, ...(publishedDate ? { publishedDate } : {}) });
   }
   return hits;
 }
@@ -68,7 +84,7 @@ export function buildSearchDigest(sources: WebSearchHit[]): string {
   return sources
     .map((s, i) => {
       const snippet = s.snippet.length > SNIPPET_MAX_CHARS ? `${s.snippet.slice(0, SNIPPET_MAX_CHARS)}…` : s.snippet;
-      return `[${i + 1}] ${s.title} — ${s.url}${snippet ? `\nExtracto: ${snippet}` : ''}`;
+      return `[${i + 1}] ${s.title} — ${s.url}${s.publishedDate ? ` · Publicado: ${s.publishedDate}` : ''}${snippet ? `\nExtracto: ${snippet}` : ''}`;
     })
     .join('\n\n');
 }
@@ -82,7 +98,12 @@ class TavilyHttpError extends Error {
   }
 }
 
-async function searchOne(query: string, apiKey: string, timeoutMs: number): Promise<WebSearchHit[]> {
+async function searchOne(
+  query: string,
+  apiKey: string,
+  timeoutMs: number,
+  startDate: string,
+): Promise<WebSearchHit[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
   try {
@@ -100,6 +121,11 @@ async function searchOne(query: string, apiKey: string, timeoutMs: number): Prom
         max_results: MAX_RESULTS_PER_QUERY,
         include_answer: false,
         include_raw_content: false,
+        // Ventana de vigencia: Tavily filtra por fecha de publicación
+        // (las fuentes sin fecha detectable no se eliminan aquí; las
+        // descarta el parseo si su fecha conocida es anterior al corte).
+        start_date: startDate,
+        include_published_date: true,
       }),
       signal: controller.signal,
     });
@@ -112,7 +138,7 @@ async function searchOne(query: string, apiKey: string, timeoutMs: number): Prom
       }
       throw new TavilyHttpError(response.status, `HTTP ${response.status} ${detail}`.trim());
     }
-    return parseTavilyResults(await response.json());
+    return parseTavilyResults(await response.json(), { minDate: startDate });
   } finally {
     clearTimeout(timer);
   }
@@ -131,6 +157,7 @@ export async function searchFundingWeb(
   if (!apiKey) {
     throw new AiError('Falta configurar TAVILY_API_KEY en el servidor para la búsqueda web del radar.', 500);
   }
+  const startDate = fundingCutoffISODate();
   const cleanQueries = Array.from(new Set(queries.map((q) => q.trim()).filter(Boolean))).slice(0, 10);
   if (cleanQueries.length === 0) {
     throw new AiError('No hay consultas de búsqueda para el radar de financiadores.', 400);
@@ -148,7 +175,7 @@ export async function searchFundingWeb(
     const timeout = Math.min(SEARCH_TIMEOUT_MS, remaining);
     const settled = await Promise.allSettled(
       batch.map(async (query) => {
-        const hits = await searchOne(query, apiKey, timeout);
+        const hits = await searchOne(query, apiKey, timeout, startDate);
         return { query, hits };
       }),
     );
@@ -171,13 +198,21 @@ export async function searchFundingWeb(
   }
 
   const seen = new Set<string>();
-  const sources: WebSearchHit[] = [];
+  const deduped: WebSearchHit[] = [];
   for (const hit of collected) {
     if (seen.has(hit.url)) continue;
     seen.add(hit.url);
-    sources.push(hit);
-    if (sources.length >= MAX_SOURCES) break;
+    deduped.push(hit);
   }
+  // Más recientes primero (sin fecha detectable al final): la extracción
+  // prioriza las fuentes con fecha conocida dentro de la ventana de 18 meses.
+  deduped.sort((a, b) => {
+    if (a.publishedDate && b.publishedDate) return b.publishedDate.localeCompare(a.publishedDate);
+    if (a.publishedDate) return -1;
+    if (b.publishedDate) return 1;
+    return 0;
+  });
+  const sources = deduped.slice(0, MAX_SOURCES);
 
   if (sources.length === 0) {
     if (authFailures > 0 && executed.length === 0) {
@@ -192,7 +227,7 @@ export async function searchFundingWeb(
     console.warn(`[ai/tavily] ${failures} consulta(s) fallaron; se continúa con ${sources.length} fuentes.`);
   }
   console.log(
-    `[ai/tavily] consultas=${executed.length}/${cleanQueries.length} fuentes=${sources.length}`,
+    `[ai/tavily] consultas=${executed.length}/${cleanQueries.length} fuentes=${sources.length} desde=${startDate}`,
   );
   return { sources, queries: executed.length > 0 ? executed : cleanQueries, digest: buildSearchDigest(sources) };
 }

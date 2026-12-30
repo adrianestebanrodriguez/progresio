@@ -3,6 +3,7 @@ import { formatMoney } from '../format';
 import type { CatalogFunder } from '../funding/catalog';
 import type { FundingProjectContext } from '../funding/evidence';
 import { buildSearchQueries, type FunderProfile } from '../funding/profile';
+import { fundingCutoffISODate } from '../funding/recency';
 import { FIT_DIMENSIONS } from '../funding/score';
 import { IMPROVEMENT_SECTIONS } from '../funding/sections';
 import type { Funder, FunderSource, FundingFilters, Reconciliation } from '../types';
@@ -559,6 +560,7 @@ ${searchText || 'Sin extractos.'}
 
 TAREA
 Extrae fichas de financiadores REALES que aparezcan sustentados en las fuentes numeradas. Devuelve hasta 4 fichas (menos si no hay sustento suficiente) en el arreglo funders. Prioriza las mejor sustentadas por las fuentes.
+- REGLA DE VIGENCIA — MÁXIMO 18 MESES: solo extrae financiadores cuya fuente haya sido publicada o actualizada desde el ${fundingCutoffISODate()} en adelante, o cuya convocatoria/plazo siga vigente después de esa fecha. Excluye toda ficha sustentada solo en fuentes anteriores a esa fecha o con plazo ya vencido antes de esa fecha, aunque el tema sea pertinente. Si el extracto no muestra fecha ni vigencia detectable, exclúyela ante la duda: solo valen fuentes con evidencia de actualidad.
 - sourceIndexes: entre 1 y 4 números de las fuentes que sustentan la ficha. Obligatorio; si un financiador no está en ninguna fuente numerada, no lo incluyas.
 - country y region: obligatorios en todas las fichas (texto). Si la fuente no indica país, usa el país predominante de la convocatoria o "Sin dato en la fuente"; region usa el ámbito (p. ej. "Colombia", "Latinoamérica" o "Global").
 - website: URL de la convocatoria o del financiador que coincida con una de las fuentes citadas.

@@ -508,6 +508,19 @@ describe('normalizeWebFunders', () => {
     expect(out[1].sources[0].url).toBe('https://otra.org/nota');
   });
 
+  it('descarta fichas con deadline anterior al corte de vigencia (18 meses)', () => {
+    const res: WebFundersResponse = {
+      funders: [
+        webFunder({ name: 'Fondo Viejo', sourceIndexes: [1], deadline: '2020-01-15' }),
+        webFunder({ name: 'Fondo Reciente', sourceIndexes: [1], deadline: '2027-01-15' }),
+        webFunder({ name: 'Fondo Sin Plazo', sourceIndexes: [1], deadline: 'sin dato' }),
+        webFunder({ name: 'Fondo Plazo Largo', sourceIndexes: [1], deadline: '15 de enero de 2020' }),
+      ],
+    };
+    const out = normalizeWebFunders(res, sources, '2026-02-01T00:00:00.000Z', 8, '2025-06-30');
+    expect(out.map((f) => f.name)).toEqual(['Fondo Reciente', 'Fondo Sin Plazo']);
+  });
+
   it('usa el índice de la fuente como accessedAt si viene y mapea ticket/moneda/plazo', () => {
     const res: WebFundersResponse = {
       funders: [

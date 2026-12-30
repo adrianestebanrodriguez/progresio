@@ -3,6 +3,7 @@ import type { CatalogFunder } from '../funding/catalog';
 import { funderDedupeKey } from '../funding/discovery';
 import { projectBasisHash } from '../funding/hash';
 import { dedupeSources, isValidSourceUrl } from '../funding/sources';
+import { isBeforeCutoff } from '../funding/recency';
 import type { GroundedSource } from './gemini';
 import { uid } from '../id';
 import { STAKEHOLDER_TYPES } from '../constants';
@@ -450,6 +451,7 @@ export function normalizeWebFunders(
   sources: Array<FunderSource | GroundedSource>,
   accessedAt: string,
   max = 8,
+  minDate?: string,
 ): Funder[] {
   // Se conserva la posición original de cada fuente para que los índice citados
   // por la IA sigan apuntando a la misma URL aunque alguna entrada sea inválida.
@@ -476,6 +478,8 @@ export function normalizeWebFunders(
       cited.push(source);
     }
     if (cited.length === 0) continue; // Sin fuente real: se descarta (anti-alucinación).
+    // Vigencia: un plazo ya vencido antes del corte de 18 meses no se entrega.
+    if (minDate && isBeforeCutoff(raw.deadline, minDate)) continue;
     const website = isValidSourceUrl(raw.website) ? raw.website.trim() : cited[0].url;
     const name = raw.name.trim();
     if (!name) continue;
