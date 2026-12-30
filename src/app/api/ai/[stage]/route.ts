@@ -1,6 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/supabase/server';
-import { AiError, generateGrounded, generateStructured } from '@/lib/ai/gemini';
+import { AiError, generateStructured } from '@/lib/ai/gemini';
+import { generateStructuredNvidia } from '@/lib/ai/nvidia';
+import { searchFundingWeb } from '@/lib/ai/websearch';
 import {
   activitiesJsonSchema,
   alternativesJsonSchema,
@@ -35,7 +37,6 @@ import {
   buildBudgetPrompt,
   buildCatalogAssessmentPrompt,
   buildDofaPrompt,
-  buildFundingSearchPrompt,
   buildLogframePrompt,
   buildReconcilePrompt,
   buildStakeholdersPrompt,
@@ -292,7 +293,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
               { status: 404 },
             );
           }
-          const res = await generateStructured({
+          const res = await generateStructuredNvidia({
             ...buildCatalogAssessmentPrompt(payload, candidates),
             jsonSchema: catalogAssessmentsJsonSchema,
             zod: catalogAssessmentsResponseSchema,
@@ -323,13 +324,11 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         // Presupuesto compartido: 240 s - ya transcurrido, con margen de 30 s para Vercel.
         const sharedDeadline = Date.now() + 210_000;
         const queries = buildSearchQueries(payload.profile, payload.filters);
-        const grounded = await generateGrounded({
-          ...buildFundingSearchPrompt(payload.profile, payload.filters),
-          model: process.env.FUNDING_SEARCH_MODEL?.trim() || undefined,
-          deadlineMs: sharedDeadline,
-        });
+        // Búsqueda web real con Tavily (fuentes + extractos); la extracción
+        // estructurada y el resto del módulo corren en NVIDIA, no en Gemini.
+        const web = await searchFundingWeb(queries, { deadlineMs: sharedDeadline });
         const groundedSources: FunderSource[] = dedupeSources(
-          grounded.sources.map((s) => normalizeSource({ title: s.title, url: s.url, accessedAt: now })),
+          web.sources.map((s) => normalizeSource({ title: s.title, url: s.url, accessedAt: now })),
         );
         if (groundedSources.length === 0) {
           throw new AiError(
@@ -337,8 +336,8 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
             502,
           );
         }
-        const extraction = await generateStructured({
-          ...buildWebExtractionPrompt(payload, groundedSources, grounded.text),
+        const extraction = await generateStructuredNvidia({
+          ...buildWebExtractionPrompt(payload, groundedSources, web.digest),
           jsonSchema: webFundersJsonSchema,
           zod: webFundersResponseSchema,
           deadlineMs: sharedDeadline,
@@ -355,7 +354,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         const remainingForCatalog = Math.max(0, sharedDeadline - Date.now());
         if (candidates.length > 0 && remainingForCatalog > 30_000) {
           try {
-            const res = await generateStructured({
+            const res = await generateStructuredNvidia({
               ...buildCatalogAssessmentPrompt(payload, candidates),
               jsonSchema: catalogAssessmentsJsonSchema,
               zod: catalogAssessmentsResponseSchema,
@@ -386,7 +385,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
             research: {
               lastRunAt: now,
               mode: 'web',
-              queries: grounded.queries.length > 0 ? grounded.queries : queries,
+              queries: web.queries.length > 0 ? web.queries : queries,
               sources: groundedSources,
               ...(warning ? { warning } : {}),
             },
@@ -399,7 +398,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         if (!payload.context || !Array.isArray(payload.funders) || payload.funders.length === 0) {
           return badRequest('Faltan el expediente o los financiadores seleccionados.');
         }
-        const res = await generateStructured({
+        const res = await generateStructuredNvidia({
           ...buildThesesPrompt(payload),
           jsonSchema: thesesJsonSchema,
           zod: thesesResponseSchema,
@@ -416,7 +415,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         if (!payload.context || !Array.isArray(payload.funders) || payload.funders.length === 0) {
           return badRequest('Faltan el expediente o los financiadores a conciliar.');
         }
-        const res = await generateStructured({
+        const res = await generateStructuredNvidia({
           ...buildReconcilePrompt(payload),
           jsonSchema: reconcileJsonSchema,
           zod: reconcileResponseSchema,
@@ -431,7 +430,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
       case 'dofa': {
         const payload = body as DofaPayload;
         if (!payload.context) return badRequest('Falta el expediente para elaborar la DOFA.');
-        const res = await generateStructured({
+        const res = await generateStructuredNvidia({
           ...buildDofaPrompt(payload),
           jsonSchema: dofaJsonSchema,
           zod: dofaResponseSchema,

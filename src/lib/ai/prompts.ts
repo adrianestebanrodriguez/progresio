@@ -553,8 +553,8 @@ ${fundingFiltersBlock(p.filters)}
 FUENTES WEB RECUPERADAS (numeradas; solo puedes usar estas)
 ${sourceList || 'Sin fuentes recuperadas.'}
 
-SÍNTESIS DE LA BÚSQUEDA WEB
-${searchText || 'Sin síntesis.'}
+EXTRACTOS RECUPERADOS DE LA BÚSQUEDA WEB (numerados igual que las fuentes)
+${searchText || 'Sin extractos.'}
 
 TAREA
 Extrae fichas de financiadores REALES que aparezcan sustentados en las fuentes numeradas. Devuelve hasta 8 fichas (menos si no hay sustento suficiente) en el arreglo funders.

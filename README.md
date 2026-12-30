@@ -73,16 +73,21 @@ GEMINI_MODEL=gemini-3-flash-preview
 GEMINI_FALLBACK_MODELS=gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-flash-latest
 FUNDING_WEB_SEARCH=on
 FUNDING_MAX_FUNDERS=8
-FUNDING_SEARCH_MODEL=
+NVIDIA_API_KEY=tu_clave_de_nvidia
+NVIDIA_MODEL=
+NVIDIA_FALLBACK_MODELS=
+TAVILY_API_KEY=tu_clave_de_tavily
 ```
 
 - `NEXT_PUBLIC_SUPABASE_URL` y `NEXT_PUBLIC_SUPABASE_ANON_KEY`: **Project Settings → API**.
 - `GEMINI_API_KEY`: se obtiene en Google AI Studio. Se usa **solo en el servidor** (rutas `/api/...`); nunca se expone al navegador.
 - `GEMINI_MODEL`: opcional. Por defecto `gemini-3.6-flash` (estable; los modelos *preview* tienen límites de cuota más bajos). El cliente de Gemini usa `apiVersion: 'v1beta'`.
 - `GEMINI_FALLBACK_MODELS`: opcional. Lista separada por comas de modelos de respaldo; si el modelo principal está saturado (503/429), rechaza la solicitud (400, p. ej. por no soportar la búsqueda con Google o estar deprecado), tarda más de 75 s o no está disponible (404), la app prueba el siguiente automáticamente y los límites de cuota son por modelo. Por defecto: `gemini-3.5-flash-lite,gemini-3.8-flash,gemini-helium,gemini-3.1-flash-lite` (todos soportan grounding y salida JSON). Usa `off` para desactivarlos.
-- `FUNDING_WEB_SEARCH`: opcional. `on` (por defecto) permite el radar en modo búsqueda web con Google Search grounding. Usa `off`, `false`, `0` o `no` para desactivarlo en el servidor (el modo catálogo sigue disponible y una petición `web` responde `403`).
+- `FUNDING_WEB_SEARCH`: opcional. `on` (por defecto) permite el radar en modo búsqueda web con Tavily. Usa `off`, `false`, `0` o `no` para desactivarlo en el servidor (el modo catálogo sigue disponible y una petición `web` responde `403`).
 - `FUNDING_MAX_FUNDERS`: opcional. Máximo de financiadores devueltos por corrida del radar; se limita a `1–12` (por defecto `8`).
-- `FUNDING_SEARCH_MODEL`: opcional. Modelo usado solo en la fase de búsqueda con grounding; vacío usa `GEMINI_MODEL`. La extracción estructurada posterior usa el cliente habitual.
+- `NVIDIA_API_KEY`: clave de NVIDIA (build.nvidia.com) para **todo el módulo de Financiación** (radar, tesis, conciliación y DOFA), solo en el servidor. El pipeline principal del proyecto sigue con Gemini.
+- `NVIDIA_MODEL` / `NVIDIA_FALLBACK_MODELS`: modelo principal y respaldos de NVIDIA (separados por coma; `off` desactiva los respaldos). Por defecto: `qwen/qwen4-35b-a3b` con `poolside/laguna-xs-2.1` y `nvidia/nemotron-3.5-lightning-30b-a3b`. Los modelos de NVIDIA no buscan en la web: las fuentes las aporta Tavily.
+- `TAVILY_API_KEY`: clave de Tavily (tavily.com) para la búsqueda web real del radar, solo en el servidor.
 
 > **Seguridad de claves.** Si alguna clave real fue compartida por un chat o correo, rótala: genera una nueva en AI Studio / Supabase, actualiza `.env.local` y las variables de Vercel, y revoca la anterior. No subas `.env.local` a Git.
 
@@ -91,10 +96,10 @@ FUNDING_SEARCH_MODEL=
 ## 3. Despliegue en Vercel
 
 1. Sube el repositorio a GitHub/GitLab/Bitbucket e impórtalo en Vercel (framework detectado: Next.js; no hace falta cambiar el comando de build).
-2. En **Project Settings → Environment Variables**, agrega las variables de la sección 2.3 (las dos de Supabase, `GEMINI_API_KEY` y las opcionales de Gemini y financiación) para Production (y opcionalmente Preview/Development).
-3. Despliega. La función de IA (`/api/ai/[stage]`) corre en Node.js con `maxDuration = 300` y la de Excel (`/api/proyectos/[id]/excel`) con `maxDuration = 60`. Cada etapa es una llamada independiente a Gemini, pero con demanda alta puede tardar entre 40 y 150 s, así que conviene mantener **Fluid Compute** activado (viene por defecto en proyectos nuevos de Vercel) para que el límite de 300 s se aplique; con el límite antiguo de 60 s las etapas lentas se cortarían. El radar web hace tres llamadas (búsqueda grounded, extracción y, si hay tiempo, evaluación del catálogo) dentro del mismo presupuesto de 300 s.
+2. En **Project Settings → Environment Variables**, agrega las variables de la sección 2.3 (las dos de Supabase, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `TAVILY_API_KEY` y las opcionales) para Production (y opcionalmente Preview/Development). Las claves de servidor se guardan como **Secret**; las dos públicas de Supabase, como **Config**.
+3. Despliega. La función de IA (`/api/ai/[stage]`) corre en Node.js con `maxDuration = 300` y la de Excel (`/api/proyectos/[id]/excel`) con `maxDuration = 60`. Cada etapa es una llamada independiente a Gemini, pero con demanda alta puede tardar entre 40 y 150 s, así que conviene mantener **Fluid Compute** activado (viene por defecto en proyectos nuevos de Vercel) para que el límite de 300 s se aplique; con el límite antiguo de 60 s las etapas lentas se cortarían. El radar web hace las consultas a Tavily más la extracción en NVIDIA (y, si hay tiempo, la evaluación del catálogo también en NVIDIA) dentro del mismo presupuesto de 300 s.
 
-> **Costo y privacidad de la búsqueda web.** Google Search grounding se factura por consulta (aprox. 5.000 consultas gratis al mes y ~US$14 por 1.000 adicionales según tu cuenta; límite de 1.500 consultas diarias) y consume cuota del proyecto de Google. En modo web solo se envía a Gemini un perfil saneado del proyecto (sector, ubicación, temas, moneda, presupuesto, duración y tipo de organización) y las consultas derivadas; nunca el brief ni textos internos. La app pide confirmación explícita antes de ejecutar la búsqueda web y permite desactivarla con `FUNDING_WEB_SEARCH=off`.
+> **Costo y privacidad de la búsqueda web.** Tavily se factura por crédito de búsqueda (el plan gratuito incluye 1.000 créditos/mes según tu cuenta) y NVIDIA consume la cuota de tu clave de build.nvidia.com. En modo web solo se envían a Tavily las consultas derivadas de un perfil saneado del proyecto (sector, ubicación, temas, moneda, presupuesto, duración y tipo de organización); nunca el brief ni textos internos. La app pide confirmación explícita antes de ejecutar la búsqueda web y permite desactivarla con `FUNDING_WEB_SEARCH=off`.
 4. Tras el primer despliegue, verifica en Supabase **Authentication → URL Configuration** que la URL de producción esté permitida como *Site URL* / *Redirect URLs*.
 
 No se usa middleware de Next.js: la protección de páginas es del lado del cliente (`useRequireAuth`) y, de forma crítica, la API valida la sesión contra Supabase en cada petición y devuelve `401` si no hay usuario; RLS impide acceder a datos de otra cuenta incluso conociendo un `id`.
@@ -111,7 +116,7 @@ No se usa middleware de Next.js: la protección de páginas es del lado del clie
 6. **Resumen** (`/proyecto/[id]`): cifras clave, avance de construcción, **chequeo de coherencia** en vivo (11 verificaciones), metadatos y resumen ejecutivo editables, descarga del respaldo JSON.
 7. **Informe** (`/proyecto/[id]/informe`): informe imprimible en A4 con portada y todas las secciones, incluido presupuesto y flujo de caja. Usa “Imprimir o guardar en PDF” del navegador. La exportación a Excel (`.xlsx`, doce hojas) está disponible desde el taller, el resumen y el informe.
 8. **Financiación** (módulo opcional, disponible cuando el expediente está listo o ya tiene financiadores):
-   - **Radar** (`/proyecto/[id]/financiadores`): descubre y prioriza financiadores de los siete tipos (cooperación, multilateral, público, filantropía, banca de desarrollo, VC de impacto y aceleradoras) con cobertura global y prioridad Colombia/Latinoamérica. Funciona en modo **catálogo curado** (34 fichas semilla evaluadas por la IA) o **búsqueda web** con Google Search grounding y citas verificables; el modo web combina la extracción web con la evaluación del catálogo (híbrido). La app pide confirmación antes de ejecutar la búsqueda web (consume cuota de Google Search) y muestra las consultas y fuentes recuperadas.
+   - **Radar** (`/proyecto/[id]/financiadores`): descubre y prioriza financiadores de los siete tipos (cooperación, multilateral, público, filantropía, banca de desarrollo, VC de impacto y aceleradoras) con cobertura global y prioridad Colombia/Latinoamérica. Funciona en modo **catálogo curado** (34 fichas semilla evaluadas por la IA) o **búsqueda web** con Tavily y citas verificables (la extracción y el análisis corren en NVIDIA); el modo web combina la extracción web con la evaluación del catálogo (híbrido). La app pide confirmación antes de ejecutar la búsqueda web (consume créditos de Tavily) y muestra las consultas y fuentes recuperadas.
    - **Análisis de encaje**: la IA califica 11 dimensiones (0–3) con evidencia y el código calcula el puntaje 0–100; un requisito duro incumplido marca al financiador como **no elegible** independientemente del puntaje. Cada ficha conserva tesis, base de la tesis (declarada o inferida), ticket en su moneda original, plazo, requisitos, documentos, criterios y fuentes. El radar es exploratorio y no exhaustivo.
    - **Tesis y criterios** (`/proyecto/[id]/financiadores`, corta lista): profundiza en los financiadores seleccionados o, en su defecto, en los elegibles mejor puntuados (hasta 5).
    - **Conciliación** (`/proyecto/[id]/conciliacion`): contrasta los criterios de los financiadores del shortlist con la evidencia del expediente; cada brecha recibe una **mejora propuesta** (acción, texto sugerido, impacto, esfuerzo y sección enlazada). Las propuestas **nunca se aplican automáticamente**: el analista decide si edita el expediente.
@@ -160,7 +165,8 @@ src/
     data/projects.ts            CRUD contra Supabase
     supabase/{client,server}.ts Clientes de navegador y servidor
     ai/                         schemas (Zod), geminiSchemas, prompts, payloads,
-                                apply (normalizadores), gemini (SDK + grounding), client
+                                apply (normalizadores), gemini (SDK), nvidia (financiación),
+                                websearch (Tavily), client
     export/{excel,fundingMarkdown,json}.ts  Excel, dossier Markdown y respaldo/restauración JSON
 supabase/migrations/0001_init.sql
 ARQUITECTURA.md
@@ -220,4 +226,4 @@ Verifican que Gemini devuelva JSON válido para todas las etapas, que los normal
 - **Tiempo de respuesta de la IA**: cada etapa hace una llamada a Gemini con un máximo de 75 s por intento y 240 s en total (la ruta declara `maxDuration = 300`); si un modelo falla por saturación o lentitud se rota al siguiente antes de agotar el tiempo. En local no hay límite de plataforma; en Vercel conviene mantener Fluid Compute activado.
 - **ExcelJS** se ejecuta solo en el servidor (`serverExternalPackages`) para evitar problemas de empaquetado.
 - **Diseño**: sistema visual “framed-sheet” con tipografía IBM Plex Sans / Plex Mono, sin sombras ni degradados, color reservado a datos y a la acción primaria; navegación lateral en escritorio y cajón en móvil (< 1024 px).
-- **Financiación**: el radar es exploratorio y no exhaustivo; la búsqueda web depende de la disponibilidad y cuota de Google Search grounding, y en modo catálogo el universo se limita a las 34 fichas curadas. Los montos se conservan en su moneda original sin conversión. Las mejoras de conciliación son propuestas y nunca modifican el expediente automáticamente; el analista es un revisor humano externo y no hay roles nuevos. La búsqueda web requiere `FUNDING_WEB_SEARCH` activo y confirmación explícita del usuario.
+- **Financiación**: el radar es exploratorio y no exhaustivo; la búsqueda web depende de la disponibilidad y cuota de Tavily, y en modo catálogo el universo se limita a las 34 fichas curadas. Los montos se conservan en su moneda original sin conversión. Las mejoras de conciliación son propuestas y nunca modifican el expediente automáticamente; el analista es un revisor humano externo y no hay roles nuevos. La búsqueda web requiere `FUNDING_WEB_SEARCH` activo y confirmación explícita del usuario.

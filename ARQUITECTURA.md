@@ -16,7 +16,7 @@
 | Persistencia | Supabase Postgres (tabla `projects`, documento JSONB por proyecto) con RLS por usuario |
 | Estado cliente | Zustand + Immer, autoguardado con debounce en Supabase |
 | Exportables | PDF (informe imprimible A4 con `@media print`), Excel (`.xlsx` con ExcelJS, 12 hojas), dossier Markdown y respaldo JSON |
-| Financiación | Módulo opcional posterior a `ready`: radar de financiadores (catálogo curado + búsqueda web con Google Search grounding), conciliación con mejoras propuestas y DOFA |
+| Financiación | Módulo opcional posterior a `ready`: radar de financiadores (catálogo curado + búsqueda web con Tavily; análisis en NVIDIA), conciliación con mejoras propuestas y DOFA |
 | Despliegue | Vercel (funciones Node.js, `maxDuration = 60`) |
 | Monedas | COP (predeterminada), USD, EUR — seleccionables por proyecto |
 
@@ -132,7 +132,7 @@ Dofa = { strengths/weaknesses/opportunities/threats: DofaItem[] { id, statement,
 
 - **Encaje determinista** (`src/lib/funding/score.ts`): la IA califica 11 dimensiones (0–3) con nota de evidencia; el código pondera y normaliza (`computeFitScore`, 0–100). Cualquier requisito duro en `blockers` marca `eligible = false` y el financiador se ordena al final. `rankFunders` ordena por elegibilidad → fuente verificada → encaje → confianza → plazo → nombre y asigna estados (`prioridad` solo para elegibles verificados con encaje ≥ 60 y cupo; `descartado` por no elegible o encaje < 30). `selectDefaultShortlist` preselecciona hasta 3 elegibles; `shortlistFunders` respeta la selección manual (máx. 5).
 - **Anti-alucinación**: toda ficha web exige al menos una URL `http(s)` real citada por índice de fuente (`normalizeWebFunders` descarta fichas sin índice válido); las fichas de catálogo se generan desde fichas semilla curadas. Los montos se conservan en su moneda original sin conversión y los plazos dudosos se normalizan a `null`.
-- **Búsqueda web**: `buildFunderProfile` construye un perfil saneado (sector, ubicación, país, temas de una taxonomía cerrada, moneda, presupuesto, duración y tipo de organización); `buildSearchQueries` deriva las consultas solo de ese perfil. Nunca se envía el brief ni textos internos. Fases: `generateGrounded` (Google Search grounding con `groundingMetadata` y citas) → extracción estructurada (`generateStructured`) con índices de fuente → evaluación del catálogo curado (híbrido, se omite si el tiempo transcurrido ≥ 120 s) → `mergeFunders` deduplica por nombre/dominio normalizado.
+- **Búsqueda web**: `buildFunderProfile` construye un perfil saneado (sector, ubicación, país, temas de una taxonomía cerrada, moneda, presupuesto, duración y tipo de organización); `buildSearchQueries` deriva las consultas solo de ese perfil. Nunca se envía el brief ni textos internos. Fases: `searchFundingWeb` (Tavily: fuentes reales con extractos) → extracción estructurada en NVIDIA (`generateStructuredNvidia`) con índices de fuente → evaluación del catálogo curado en NVIDIA (híbrido, se omite si queda poco presupuesto de tiempo) → `mergeFunders` deduplica por nombre/dominio normalizado. Todo el módulo de financiación (catálogo, web, tesis, conciliación, DOFA) corre en NVIDIA; el pipeline principal del proyecto sigue en Gemini.
 - **Frescura**: `projectBasisHash` (hash FNV-1a doble de `projectBasis`: brief, meta, alternativa elegida, alternativas, resumen, involucrados, árboles, marco lógico, actividades, presupuesto) se guarda en `reconciliation.basisHash` y `dofa.basisHash` al aplicar la etapa. `isReconciliationStale` e `isDofaStale` detectan cambios posteriores; `isDofaOlderThanReconciliation` marca la DOFA si la conciliación se rehízo después. Un nuevo radar o análisis de tesis limpia conciliación y DOFA y sus estados.
 - **Mejoras solo-propuesta**: la conciliación devuelve acción, sección sugerida (una de `resumen`, `marco-logico`, `actividades`, `cronograma`, `presupuesto`, `involucrados`), texto sugerido, impacto y esfuerzo; la UI enlaza a la sección pero nunca modifica el expediente.
 
@@ -199,7 +199,7 @@ Navegador (React client components)
   3. Parsea JSON (limpiando cercas de código si aparecen) y valida con Zod (`src/lib/ai/schemas.ts`).
   4. Si falla, reintenta (máx. 2 intentos) enviando el error de validación como corrección.
   5. Temperatura 0.8–1.0 según etapa; `maxOutputTokens` acorde al tamaño esperado.
-- Modelo: `GEMINI_MODEL` (por defecto `gemini-3.6-flash`, estable), con respaldos automáticos `GEMINI_FALLBACK_MODELS` (por defecto `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-helium`, `gemini-3.1-flash-lite`) cuando el principal devuelve saturación (503/429), rechaza la solicitud (400, p. ej. sin soporte de grounding o deprecado), es lento o no está disponible (404). Solo 401/403 (credenciales) abortan la rotación; ante 429/503 hay una espera breve antes de probar el siguiente modelo.
+- Modelo: `GEMINI_MODEL` (por defecto `gemini-3.6-flash`, estable), con respaldos automáticos `GEMINI_FALLBACK_MODELS` (por defecto `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-helium`, `gemini-3.1-flash-lite`) cuando el principal devuelve saturación (503/429), rechaza la solicitud (400, p. ej. sin soporte de grounding o deprecado), es lento o no está disponible (404). Solo 401/403 (credenciales) abortan la rotación; ante 429/503 hay una espera breve antes de probar el siguiente modelo. **Excepción:** las etapas de financiación (`funders`, `theses`, `reconcile`, `dofa`) usan `generateStructuredNvidia()` (`src/lib/ai/nvidia.ts`, modelos `NVIDIA_MODEL`/`NVIDIA_FALLBACK_MODELS`, por defecto `qwen/qwen4-35b-a3b` → `poolside/laguna-xs-2.1` → `nvidia/nemotron-3.5-lightning-30b-a3b`) con la misma validación Zod y reintentos; la búsqueda web usa Tavily (`src/lib/ai/websearch.ts`) en lugar de grounding.
 - Límite de ejecución: `export const maxDuration = 300` (con presupuesto interno de 240 s y 75 s máximos por llamada a Gemini).
 
 ### 5.2 Etapas y contenido
@@ -221,9 +221,9 @@ Navegador (React client components)
 #### 5.2.1 Financiación: seguridad, cuota y errores
 
 - La ruta aplica el mismo control de sesión que el resto de etapas; `maxDuration = 300`.
-- `FUNDING_WEB_SEARCH=off|false|0|no` hace que el modo `web` responda `403` con un mensaje que invita a usar el catálogo curado. `FUNDING_MAX_FUNDERS` (1–12, por defecto 8) limita las fichas devueltas. `FUNDING_SEARCH_MODEL` permite usar otro modelo en la fase grounded.
+- `FUNDING_WEB_SEARCH=off|false|0|no` hace que el modo `web` responda `403` con un mensaje que invita a usar el catálogo curado. `FUNDING_MAX_FUNDERS` (1–12, por defecto 8) limita las fichas devueltas. `NVIDIA_API_KEY`, `NVIDIA_MODEL` y `NVIDIA_FALLBACK_MODELS` configuran los modelos de NVIDIA del módulo; `TAVILY_API_KEY` habilita la búsqueda web real.
 - En modo web, si no hay fuentes citables o ninguna ficha cita una fuente real, se responde `502` en español. Si la evaluación híbrida del catálogo falla o excede 120 s, se devuelve solo lo web con un aviso en `research.warning`.
-- La respuesta de `funders` incluye `research` (`lastRunAt`, `mode`, `queries`, `sources`, `warning?`); `queries` usa las realmente ejecutadas por grounding o, en su defecto, las derivadas del perfil.
+- La respuesta de `funders` incluye `research` (`lastRunAt`, `mode`, `queries`, `sources`, `warning?`); `queries` usa las realmente ejecutadas en Tavily o, en su defecto, las derivadas del perfil.
 - Los prompts de financiación imponen: citar solo fuentes reales, no inventar plazos ni montos, marcar la base de la tesis (declarada o inferida), mantener montos en su moneda original y tratar el radar como exploratorio no exhaustivo.
 
 ### 5.3 Estructura de carpetas
@@ -264,7 +264,7 @@ src/
    ├─ types.ts, constants.ts, format.ts, budget.ts, demo.ts, id.ts, status.ts, project.ts
    ├─ funding/       (catalog, profile, discovery, score, hash, dofa, sections, sources, evidence, display)
    ├─ store/projectStore.ts
-   ├─ ai/ (gemini.ts, schemas.ts, prompts.ts, apply.ts, payloads.ts)
+   ├─ ai/ (gemini.ts, nvidia.ts, websearch.ts, schemas.ts, prompts.ts, apply.ts, payloads.ts)
    ├─ supabase/ (client.ts, server.ts)
    ├─ export/{excel,fundingMarkdown,json}.ts
    └─ auth/useRequireAuth.ts
@@ -340,14 +340,14 @@ Solo retroalimentación (hover, foco, presión, aparición de estados y progreso
 - Cada endpoint de IA y de exportación valida la sesión con Supabase (`getUser()`), por lo que una URL pública no permite consumir cuota ajena.
 - RLS por `user_id` en `projects`. La descarga Excel lee el proyecto con el cliente del usuario (no usa `service_role`).
 - Supabase con "Confirm email" desactivado para email+contraseña mientras no haya SMTP propio (ver README).
-- Financiación: la búsqueda web solo se ejecuta tras confirmación explícita del analista; se envía un perfil saneado y nunca el brief. `FUNDING_WEB_SEARCH=off` desactiva el modo web en el servidor. La conciliación es solo-propuesta y no muta el expediente. No hay roles nuevos ni claves de terceros: solo Gemini (incluido Search grounding) y Supabase.
+- Financiación: la búsqueda web solo se ejecuta tras confirmación explícita del analista; a Tavily solo van las consultas derivadas del perfil saneado y nunca el brief. `FUNDING_WEB_SEARCH=off` desactiva el modo web en el servidor. La conciliación es solo-propuesta y no muta el expediente. No hay roles nuevos: el módulo corre con NVIDIA (modelos) + Tavily (búsqueda) y Supabase (datos/sesión); el pipeline principal sigue con Gemini.
 
 ---
 
 ## 8. Despliegue en Vercel
 
 1. Repositorio en GitHub → importar en Vercel (framework Next.js, sin configuración extra).
-2. Variables de entorno (Production y Preview): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `GEMINI_API_KEY`; opcionales `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`, `FUNDING_WEB_SEARCH`, `FUNDING_MAX_FUNDERS` y `FUNDING_SEARCH_MODEL`.
+2. Variables de entorno (Production y Preview): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY` y `TAVILY_API_KEY` (estas tres últimas como **Secret**); opcionales `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`, `NVIDIA_MODEL`, `NVIDIA_FALLBACK_MODELS`, `FUNDING_WEB_SEARCH` y `FUNDING_MAX_FUNDERS`.
 3. En Supabase → Authentication → URL Configuration: añadir la URL de Vercel.
 4. Ejecutar `supabase/migrations/0001_init.sql` en el SQL Editor.
 5. Las funciones usan Node.js runtime: `/api/ai/[stage]` con `maxDuration = 300` y `/api/proyectos/[id]/excel` con `maxDuration = 60`. Mantén Fluid Compute activado para aprovechar los 300 s.
@@ -370,5 +370,5 @@ Solo retroalimentación (hover, foco, presión, aparición de estados y progreso
 - El PDF se obtiene con la impresión del navegador ("Guardar como PDF"), sin dependencia de Chromium en servidor.
 - Los costos que propone la IA son referenciales y editables; no consulta precios de mercado en vivo.
 - El desembolso mensual es una distribución lineal por actividad (no reprograma partidas individualmente).
-- **Financiación**: el radar es exploratorio y no exhaustivo; el modo catálogo se limita a 34 fichas curadas y el modo web depende de la cuota, latencia y resultados de Google Search grounding. Los montos no se convierten de divisa y los plazos pueden quedar sin dato. La conciliación y la DOFA son insumos para el analista (revisor humano externo), no decisiones automáticas; la frescura se avisa con un hash del expediente y no se propaga a los entregables existentes.
+- **Financiación**: el radar es exploratorio y no exhaustivo; el modo catálogo se limita a 34 fichas curadas y el modo web depende de la cuota, latencia y resultados de Tavily (extracción en NVIDIA). Los montos no se convierten de divisa y los plazos pueden quedar sin dato. La conciliación y la DOFA son insumos para el analista (revisor humano externo), no decisiones automáticas; la frescura se avisa con un hash del expediente y no se propaga a los entregables existentes.
 - Futuras iteraciones: evaluación económica (VAN/TIR), línea de tiempo con hitos, colaboración, historial de versiones, SMTP propio, OAuth, más fichas de catálogo y verificación en vivo de convocatorias.

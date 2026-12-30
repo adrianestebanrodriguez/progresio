@@ -114,7 +114,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   });
 }
 
-function extractJson(text: string): unknown {
+export function extractJson(text: string): unknown {
   let t = (text || '').trim();
   if (!t) throw new SyntaxError('La IA devolvió una respuesta vacía.');
   const fence = t.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
@@ -131,7 +131,7 @@ function extractJson(text: string): unknown {
   }
 }
 
-function formatZodError(error: { issues?: Array<{ path?: PropertyKey[]; message?: string }> }): string {
+export function formatZodError(error: { issues?: Array<{ path?: PropertyKey[]; message?: string }> }): string {
   const issues = error.issues ?? [];
   return issues
     .slice(0, 8)
