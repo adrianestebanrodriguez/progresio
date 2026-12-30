@@ -584,7 +584,7 @@ FINANCIADORES SELECCIONADOS PARA ANÁLISIS PROFUNDO (${p.funders.length})
 ${funders}
 
 TAREA
-Para CADA financiador listado (funderId exacto), profundiza en su tesis, criterios de evaluación, documentos exigidos y encaje con el expediente. Devuelve una entrada por financiador, sin omitir ninguno.
+Para CADA financiador listado (funderId exacto), profundiza en su tesis, criterios de evaluación, documentos exigidos y encaje con el expediente. Devuelve exactamente un objeto raíz {"theses":[{...}]} con una entrada por financiador, sin omitir ninguno ni usar otra clave raíz (nada de "analyses").
 - thesis: tesis de inversión o lineamientos de evaluación priorizados y aterrizados al proyecto (3 o 4 frases). thesisBasis: "declarada" si la ficha/fuente la enuncia; "inferida" si la deduces.
 - focusAreas (1–5), instruments (1–4).
 - criteria: entre 3 y 6 criterios de evaluación verificables. Cada criterio con id no requerido (se asigna en código), label, requirement (qué exige el financiador) y evidenceRequired (qué debe mostrar el expediente). Usa pesos orientativos 0.05–0.3.
@@ -620,8 +620,8 @@ Para cada criterio:
 - tailoredSummary: cómo responde el expediente a la tesis del financiador (2 o 3 frases).
 - cofinancingNotes: hasta 4 notas sobre contrapartida o cofinanciamiento exigido/valorado.
 Además:
-- quickWins: entre 2 y 5 mejoras de alto impacto y bajo o medio esfuerzo, con section y funderIds reales.
-- missingEvidence: entre 2 y 8 evidencias o soportes ausentes en el expediente y necesarios para postular.
+- quickWins: ${p.funders.length === 1 ? '1 o 2 mejoras' : 'entre 2 y 5 mejoras'} de alto impacto y bajo o medio esfuerzo, con section y funderIds reales.
+- missingEvidence: ${p.funders.length === 1 ? '1 a 3 evidencias' : 'entre 2 y 8 evidencias'} o soportes ausentes en el expediente y necesarios para postular.
 No inventes contenido del expediente ni requisitos que no estén en los criterios.${instructionBlock(p.instruction)}`;
   return { system: FUNDING_SYSTEM, user, temperature: 0.4, maxOutputTokens: 20480 };
 }

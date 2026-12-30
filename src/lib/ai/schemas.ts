@@ -288,15 +288,25 @@ export const webFundersResponseSchema = z.object({
   funders: z.array(webFunderOutputSchema).min(1).max(12),
 });
 
-export const thesesResponseSchema = z.object({
+export const thesesResponseSchema = z.preprocess(
+  (raw) => {
+    if (Array.isArray(raw)) return { theses: raw };
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const r = raw as Record<string, unknown>;
+      if (!('theses' in r) && Array.isArray(r.analyses)) return { ...r, theses: r.analyses };
+      if (!('theses' in r) && 'funderId' in r) return { theses: [r] };
+    }
+    return raw;
+  },
+  z.object({
   theses: z
     .array(
       z.object({
         funderId: text(),
         thesis: text(),
-        thesisBasis: z.enum(['declarada', 'inferida']),
-        focusAreas: textList(1, 5),
-        instruments: textList(1, 4),
+        thesisBasis: z.enum(['declarada', 'inferida']).default('inferida'),
+        focusAreas: cappedTextList(5),
+        instruments: cappedTextList(4),
         criteria: z
           .array(criterionOutputSchema)
           .min(2)
@@ -306,8 +316,9 @@ export const thesesResponseSchema = z.object({
       }),
     )
     .min(1)
-    .max(6),
-});
+    .transform((arr) => arr.slice(0, 6)),
+  })
+);
 
 const improvementSectionSchema = z.enum([
   'resumen',
@@ -333,7 +344,8 @@ export const reconcileResponseSchema = z.object({
               requirement: text(),
               projectEvidence: text(),
               status: z.enum(['cumple', 'parcial', 'no cumple', 'sin evidencia']),
-              gap: text(),
+              // El prompt pide gap vacío cuando el criterio cumple plenamente.
+              gap: z.string().trim().default(''),
               improvement: z.object({
                 action: text(),
                 section: improvementSectionSchema,
@@ -344,13 +356,13 @@ export const reconcileResponseSchema = z.object({
             }),
           )
           .min(1)
-          .max(6),
+          .transform((arr) => arr.slice(0, 6)),
         tailoredSummary: text(),
-        cofinancingNotes: z.array(text()).max(4),
+        cofinancingNotes: cappedTextList(4),
       }),
     )
     .min(1)
-    .max(6),
+    .transform((arr) => arr.slice(0, 6)),
   quickWins: z
     .array(
       z.object({
@@ -361,9 +373,9 @@ export const reconcileResponseSchema = z.object({
         funderIds: z.array(text()).min(1).max(6),
       }),
     )
-    .min(1)
-    .max(8),
-  missingEvidence: textList(1, 10),
+    .transform((arr) => arr.slice(0, 8))
+    .default([]),
+  missingEvidence: cappedTextList(10),
 });
 
 const dofaItemSchema = z.object({
@@ -375,20 +387,32 @@ const dofaItemSchema = z.object({
 });
 
 export const dofaResponseSchema = z.object({
-  strengths: z.array(dofaItemSchema).min(2).max(6),
-  weaknesses: z.array(dofaItemSchema).min(2).max(6),
-  opportunities: z.array(dofaItemSchema).min(2).max(6),
-  threats: z.array(dofaItemSchema).min(2).max(6),
+  strengths: z
+    .array(dofaItemSchema)
+    .min(2)
+    .transform((arr) => arr.slice(0, 6)),
+  weaknesses: z
+    .array(dofaItemSchema)
+    .min(2)
+    .transform((arr) => arr.slice(0, 6)),
+  opportunities: z
+    .array(dofaItemSchema)
+    .min(2)
+    .transform((arr) => arr.slice(0, 6)),
+  threats: z
+    .array(dofaItemSchema)
+    .min(2)
+    .transform((arr) => arr.slice(0, 6)),
   strategies: z
     .array(
       z.object({
         type: z.enum(['FO', 'FA', 'DO', 'DA']),
         statement: text(),
-        actions: textList(1, 4),
+        actions: cappedTextList(4),
       }),
     )
-    .min(4)
-    .max(8),
+    .min(1)
+    .transform((arr) => arr.slice(0, 8)),
   plan: z
     .array(
       z.object({
@@ -398,9 +422,9 @@ export const dofaResponseSchema = z.object({
         result: text(),
       }),
     )
-    .min(3)
-    .max(9),
-  openQuestions: textList(1, 6),
+    .min(1)
+    .transform((arr) => arr.slice(0, 9)),
+  openQuestions: cappedTextList(6),
 });
 
 export type AlternativesResponse = z.infer<typeof alternativesResponseSchema>;

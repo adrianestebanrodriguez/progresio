@@ -171,7 +171,7 @@ describe('generateStructuredNvidia', () => {
     const out = await generateStructuredNvidia({
       system: 'sistema',
       user: 'usuario',
-      jsonSchema: {},
+      jsonSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
       zod: z.object({ ok: z.literal(true) }),
     });
     expect(out).toEqual({ ok: true });
@@ -179,8 +179,14 @@ describe('generateStructuredNvidia', () => {
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toContain('/chat/completions');
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer nvapi-test');
-    const body = JSON.parse(String(init.body)) as { model: string };
+    const body = JSON.parse(String(init.body)) as {
+      model: string;
+      messages: Array<{ role: string; content: string }>;
+    };
     expect(body.model).toBe('qwen/qwen4-35b-a3b');
+    // Sin esquema impuesto por API, el JSON Schema debe viajar en el prompt.
+    expect(body.messages[0].content).toContain('esquema JSON');
+    expect(body.messages[0].content).toContain('"ok"');
   });
 
   it('consume streaming SSE y desactiva el razonamiento en modelos Qwen', async () => {

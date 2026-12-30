@@ -16,6 +16,7 @@ import type {
   ThesesResponse,
   WebFundersResponse,
 } from '../ai/schemas';
+import { reconcileResponseSchema, thesesResponseSchema } from '../ai/schemas';
 import { DEFAULT_FUNDING_FILTERS } from '../constants';
 import { demoProject } from '../demo';
 import { buildFundingMarkdown } from '../export/fundingMarkdown';
@@ -920,6 +921,65 @@ describe('buildFundingMarkdown', () => {
     expect(md).toContain('Aún no hay financiadores en el radar');
     expect(md).toContain('Aún no se ha ejecutado la conciliación');
     expect(md).toContain('Aún no se ha generado la DOFA');
+  });
+});
+
+describe('thesesResponseSchema (alias de salida de NVIDIA)', () => {
+  const entry = {
+    funderId: 'fun-1',
+    thesis: 'Tesis aterrizada al proyecto.',
+    thesisBasis: 'inferida',
+    focusAreas: ['salud'],
+    instruments: ['subvención'],
+    criteria: [
+      { label: 'Alineación', requirement: 'Trabajo rural.', evidenceRequired: 'Marco lógico.', weight: 0.5 },
+      { label: 'Capacidad', requirement: 'Experiencia.', evidenceRequired: 'Informes.', weight: 0.5 },
+    ],
+    documents: ['RUT'],
+    fit: fitOutput(2),
+  };
+
+  it('acepta la clave raíz "analyses" y el arreglo/objeto directo', () => {
+    expect(thesesResponseSchema.safeParse({ analyses: [entry] }).success).toBe(true);
+    expect(thesesResponseSchema.safeParse([entry]).success).toBe(true);
+    const single = thesesResponseSchema.safeParse(entry);
+    expect(single.success).toBe(true);
+    if (single.success) expect(single.data.theses).toHaveLength(1);
+    expect(thesesResponseSchema.safeParse({ theses: [entry] }).success).toBe(true);
+  });
+});
+
+describe('reconcileResponseSchema', () => {
+  it('acepta gap vacío cuando el criterio cumple plenamente', () => {
+    const out = reconcileResponseSchema.safeParse({
+      funders: [
+        {
+          funderId: 'fun-1',
+          alignment: [
+            {
+              criterionId: 'c-1',
+              criterionLabel: 'Alineación',
+              requirement: 'Trabajo rural.',
+              projectEvidence: 'Componente 1.',
+              status: 'cumple',
+              gap: '',
+              improvement: {
+                action: 'Mantener evidencia actualizada',
+                section: 'resumen',
+                suggestedText: 'Texto sugerido.',
+                impact: 'Medio',
+                effort: 'Bajo',
+              },
+            },
+          ],
+          tailoredSummary: 'El expediente responde a la tesis.',
+          cofinancingNotes: [],
+        },
+      ],
+      quickWins: [],
+      missingEvidence: [],
+    });
+    expect(out.success).toBe(true);
   });
 });
 

@@ -313,7 +313,14 @@ export async function generateStructuredNvidia<T>(req: StructuredRequest<T>): Pr
   const apiKey = getApiKey();
   const models = getNvidiaModelCandidates();
   const deadline = resolveDeadline(req.deadlineMs);
-  const system = `${req.system}\n\nResponde SOLO con un objeto JSON válido que cumpla el esquema solicitado, sin markdown ni texto adicional.`;
+  const schemaText = (() => {
+    try {
+      return JSON.stringify(req.jsonSchema);
+    } catch {
+      return '';
+    }
+  })();
+  const system = `${req.system}\n\nResponde SOLO con un objeto JSON válido que cumpla exactamente el siguiente esquema JSON (mismas claves en la raíz y en cada objeto, sin claves adicionales, sin markdown ni texto adicional):\n${schemaText}`;
   let modelIdx = 0;
   let calls = 0;
   let validationFailures = 0;

@@ -298,6 +298,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
             ...buildCatalogAssessmentPrompt(payload, candidates),
             jsonSchema: catalogAssessmentsJsonSchema,
             zod: catalogAssessmentsResponseSchema,
+            deadlineMs: Date.now() + 270_000,
           });
           const funders = normalizeCatalogFunders(res, candidates);
           if (funders.length === 0) {
@@ -322,8 +323,9 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         }
 
         const started = Date.now();
-        // Presupuesto compartido: 240 s - ya transcurrido, con margen de 30 s para Vercel.
-        const sharedDeadline = Date.now() + 210_000;
+        // Presupuesto compartido para Tavily + extracción + catálogo híbrido,
+        // con margen de 40 s sobre el presupuesto interno y 300 s de la ruta.
+        const sharedDeadline = Date.now() + 260_000;
         const queries = buildSearchQueries(payload.profile, payload.filters);
         // Búsqueda web real con Tavily (fuentes + extractos); la extracción
         // estructurada y el resto del módulo corren en NVIDIA, no en Gemini.
@@ -399,13 +401,38 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         if (!payload.context || !Array.isArray(payload.funders) || payload.funders.length === 0) {
           return badRequest('Faltan el expediente o los financiadores seleccionados.');
         }
-        const res = await generateStructuredNvidia({
-          ...buildThesesPrompt(payload),
-          jsonSchema: thesesJsonSchema,
-          zod: thesesResponseSchema,
-        });
-        const funders = normalizeTheses(res, payload.funders);
+        // Una llamada por financiador: la salida conjunta de hasta 5 tesis
+        // completas no cabe en el presupuesto de generación de NVIDIA.
+        // Si un financiador falla, se conservan los demás (degradación parcial).
+        const deadlineMs = Date.now() + 270_000;
+        const updatedById = new Map<string, Funder>();
+        let lastError: unknown = null;
+        for (const funder of payload.funders) {
+          if (Date.now() > deadlineMs - 5_000) break;
+          try {
+            const res = await generateStructuredNvidia({
+              ...buildThesesPrompt({ ...payload, funders: [funder] }),
+              jsonSchema: thesesJsonSchema,
+              zod: thesesResponseSchema,
+              deadlineMs,
+            });
+            for (const updated of normalizeTheses(res, [funder])) {
+              updatedById.set(updated.id, updated);
+            }
+          } catch (err) {
+            lastError = err;
+            console.warn(
+              '[api/ai] tesis falló para un financiador:',
+              funder.name,
+              err instanceof Error ? err.message.slice(0, 200) : err,
+            );
+          }
+        }
+        const funders = payload.funders
+          .map((f) => updatedById.get(f.id))
+          .filter((f): f is Funder => Boolean(f));
         if (funders.length === 0) {
+          if (lastError instanceof AiError) throw lastError;
           throw new AiError('La IA no devolvió análisis para los financiadores seleccionados.', 502);
         }
         return NextResponse.json({ data: { funders } });
@@ -416,16 +443,54 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
         if (!payload.context || !Array.isArray(payload.funders) || payload.funders.length === 0) {
           return badRequest('Faltan el expediente o los financiadores a conciliar.');
         }
-        const res = await generateStructuredNvidia({
-          ...buildReconcilePrompt(payload),
-          jsonSchema: reconcileJsonSchema,
-          zod: reconcileResponseSchema,
-        });
-        const reconciliation = normalizeReconciliation(res, payload.funders);
-        if (reconciliation.byFunder.length === 0) {
+        // Una llamada por financiador y fusión de resultados: la conciliación
+        // conjunta (alignment por criterio de todos) excede con mucho el
+        // presupuesto de generación. Si uno falla, se conservan los demás.
+        const deadlineMs = Date.now() + 270_000;
+        const merged: ReturnType<typeof normalizeReconciliation> = {
+          byFunder: [],
+          quickWins: [],
+          missingEvidence: [],
+        };
+        const seenQuickWins = new Set<string>();
+        const seenMissing = new Set<string>();
+        let lastError: unknown = null;
+        for (const funder of payload.funders) {
+          if (Date.now() > deadlineMs - 5_000) break;
+          try {
+            const res = await generateStructuredNvidia({
+              ...buildReconcilePrompt({ ...payload, funders: [funder] }),
+              jsonSchema: reconcileJsonSchema,
+              zod: reconcileResponseSchema,
+              deadlineMs,
+            });
+            const rec = normalizeReconciliation(res, [funder]);
+            merged.byFunder.push(...rec.byFunder);
+            for (const w of rec.quickWins) {
+              const key = `${w.section}|${w.action}`;
+              if (seenQuickWins.has(key) || merged.quickWins.length >= 8) continue;
+              seenQuickWins.add(key);
+              merged.quickWins.push(w);
+            }
+            for (const item of rec.missingEvidence) {
+              if (seenMissing.has(item) || merged.missingEvidence.length >= 10) continue;
+              seenMissing.add(item);
+              merged.missingEvidence.push(item);
+            }
+          } catch (err) {
+            lastError = err;
+            console.warn(
+              '[api/ai] conciliación falló para un financiador:',
+              funder.name,
+              err instanceof Error ? err.message.slice(0, 200) : err,
+            );
+          }
+        }
+        if (merged.byFunder.length === 0) {
+          if (lastError instanceof AiError) throw lastError;
           throw new AiError('La IA no devolvió una conciliación válida para los financiadores.', 502);
         }
-        return NextResponse.json({ data: { reconciliation } });
+        return NextResponse.json({ data: { reconciliation: merged } });
       }
 
       case 'dofa': {
@@ -435,6 +500,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ stage: str
           ...buildDofaPrompt(payload),
           jsonSchema: dofaJsonSchema,
           zod: dofaResponseSchema,
+          deadlineMs: Date.now() + 270_000,
         });
         return NextResponse.json({ data: { dofa: normalizeDofa(res) } });
       }
